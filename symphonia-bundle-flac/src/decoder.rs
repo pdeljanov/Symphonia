@@ -911,6 +911,8 @@ fn lpc_predict<const N: usize, S: SubframeSample>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use symphonia_core::audio::Audio;
+    use symphonia_core::units::{Duration, Timestamp};
 
     /// Writes a bitstream, most-significant bit first.
     #[derive(Default)]
@@ -969,11 +971,47 @@ mod tests {
             }
         }
 
+        /// Write an LPC subframe with 15-bit coefficients and a single Rice partition.
+        fn write_lpc_subframe(
+            &mut self,
+            bps: u32,
+            warmup: &[i64],
+            coeffs: &[i32],
+            shift: u32,
+            residuals: &[i32],
+            rice_param: u32,
+        ) {
+            self.write_subframe_header(0x20 | (coeffs.len() as u64 - 1), 0);
+            for &s in warmup {
+                self.write_signed(s, bps);
+            }
+            // QLP precision (15 bits) minus 1, and the QLP shift.
+            self.write(14, 4);
+            self.write(u64::from(shift), 5);
+            for &c in coeffs {
+                self.write_signed(i64::from(c), 15);
+            }
+            self.write_residuals(residuals, rice_param);
+        }
+
         fn finish(mut self) -> Vec<u8> {
             // Pad so the reader can always fetch a full cache.
             self.buf.extend_from_slice(&[0; 8]);
             self.buf
         }
+    }
+
+    /// Reference LPC reconstruction using full-width integer arithmetic. The prediction is shifted
+    /// with an arithmetic (flooring) right shift, as required by the specification.
+    fn lpc_reference(warmup: &[i64], coeffs: &[i32], shift: u32, residuals: &[i32]) -> Vec<i64> {
+        let mut samples = warmup.to_vec();
+        for &r in residuals {
+            let n = samples.len();
+            let prediction: i64 =
+                coeffs.iter().enumerate().map(|(j, &c)| i64::from(c) * samples[n - 1 - j]).sum();
+            samples.push((prediction >> shift) + i64::from(r));
+        }
+        samples
     }
 
     // A 33-bit Side channel can represent values in the range [-2^32, 2^32 - 1].
@@ -1036,36 +1074,46 @@ mod tests {
 
     #[test]
     fn verify_33bit_lpc_subframe() {
-        let warmup = [3_000_000_000i64, 3_010_000_000];
         let coeffs = [15565i32, -7373];
         let shift = 13;
         let residuals = [100, -200, 3, 0, 4095, -4096];
 
-        let mut w = BitWriter::default();
-        w.write_subframe_header(0x20 | (coeffs.len() as u64 - 1), 0);
-        for &s in &warmup {
-            w.write_signed(s, 33);
-        }
-        // QLP precision (15 bits) minus 1, and the QLP shift.
-        w.write(14, 4);
-        w.write(shift, 5);
-        for &c in &coeffs {
-            w.write_signed(i64::from(c), 15);
-        }
-        w.write_residuals(&residuals, 8);
-        let data = w.finish();
+        // Negative predictions that are not multiples of 2^shift check that the prediction is
+        // floored (>>), and not truncated towards zero (/).
+        for warmup in [[3_000_000_000i64, 3_010_000_000], [-3_000_000_001, -3_010_000_003]] {
+            let mut w = BitWriter::default();
+            w.write_lpc_subframe(33, &warmup, &coeffs, shift, &residuals, 8);
+            let data = w.finish();
 
-        let mut expected = warmup.to_vec();
-        for &r in &residuals {
-            let n = expected.len();
-            let prediction =
-                i64::from(coeffs[0]) * expected[n - 1] + i64::from(coeffs[1]) * expected[n - 2];
-            expected.push((prediction >> shift) + i64::from(r));
+            let mut buf = [0i64; 8];
+            read_subframe(&mut BitReaderLtr::new(&data), 33, &mut buf).unwrap();
+            assert_eq!(buf[..], lpc_reference(&warmup, &coeffs, shift, &residuals)[..]);
         }
+    }
 
-        let mut buf = [0i64; 8];
-        read_subframe(&mut BitReaderLtr::new(&data), 33, &mut buf).unwrap();
-        assert_eq!(buf[..], expected[..]);
+    #[test]
+    fn verify_32bit_lpc_subframe_prediction_wraps() {
+        // s(n) = 2*s(n-1) - s(n-2). Near the i32 limits, the prediction alone exceeds the i32
+        // range, but the residual brings each sample back into range.
+        let coeffs = [8192i32, -4096];
+        let shift = 12;
+
+        let cases = [
+            ([2_146_000_000i64, 2_147_000_000], [-600_000, -500_000, -1_000]),
+            ([-2_146_000_000, -2_147_000_000], [600_000, 500_000, 1_000]),
+        ];
+
+        for (warmup, residuals) in cases {
+            let expected = lpc_reference(&warmup, &coeffs, shift, &residuals);
+
+            let mut w = BitWriter::default();
+            w.write_lpc_subframe(32, &warmup, &coeffs, shift, &residuals, 14);
+            let data = w.finish();
+
+            let mut buf = [0i32; 5];
+            read_subframe(&mut BitReaderLtr::new(&data), 32, &mut buf).unwrap();
+            assert_eq!(buf.map(i64::from)[..], expected[..]);
+        }
     }
 
     #[test]
@@ -1100,6 +1148,83 @@ mod tests {
                 decorrelate_mid_side(&mut mid, Side::I64(&side, &mut out));
                 assert_eq!((mid, out), ([l], [r]), "mid/side l={l} r={r}");
             }
+        }
+    }
+
+    /// CRC-8 with polynomial x^8 + x^2 + x + 1, as used by FLAC frame headers.
+    fn crc8(data: &[u8]) -> u8 {
+        let mut crc = 0u8;
+        for &byte in data {
+            crc ^= byte;
+            for _ in 0..8 {
+                crc = if crc & 0x80 != 0 { (crc << 1) ^ 0x07 } else { crc << 1 };
+            }
+        }
+        crc
+    }
+
+    /// Encode a 32-bit stereo frame with verbatim subframes using the given channel assignment.
+    fn encode_32bit_stereo_frame(assignment: u8, left: &[i32], right: &[i32]) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        // Sync code, fixed blocking strategy, 8-bit block size, sample rate from STREAMINFO,
+        // channel assignment, 32 bits per sample, frame number 0, and the block size minus 1.
+        for byte in [0xff, 0xf8, 0x60, (assignment << 4) | (0x7 << 1), 0x00, left.len() as u8 - 1] {
+            w.write(u64::from(byte), 8);
+        }
+        let crc = crc8(&w.buf);
+        w.write(u64::from(crc), 8);
+
+        let side: Vec<i64> =
+            left.iter().zip(right).map(|(&l, &r)| i64::from(l) - i64::from(r)).collect();
+        let mid: Vec<i64> =
+            left.iter().zip(right).map(|(&l, &r)| (i64::from(l) + i64::from(r)) >> 1).collect();
+        let left: Vec<i64> = left.iter().map(|&l| i64::from(l)).collect();
+        let right: Vec<i64> = right.iter().map(|&r| i64::from(r)).collect();
+
+        let subframes = match assignment {
+            0x8 => [(&left, 32), (&side, 33)],
+            0x9 => [(&side, 33), (&right, 32)],
+            0xa => [(&mid, 32), (&side, 33)],
+            _ => unreachable!(),
+        };
+        for (samples, bps) in subframes {
+            w.write_subframe_header(0x01, 0);
+            for &s in samples.iter() {
+                w.write_signed(s, bps);
+            }
+        }
+        w.finish()
+    }
+
+    #[test]
+    fn verify_32bit_stereo_decorrelated_frames() {
+        // STREAMINFO: 16 sample blocks, unknown frame sizes, 48 kHz, 2 channels, 32 bits per
+        // sample, unknown length, and no MD5.
+        let mut w = BitWriter::default();
+        for (value, width) in [(16, 16), (16, 16), (0, 24), (0, 24), (48000, 20), (1, 3), (31, 5)] {
+            w.write(value, width);
+        }
+        w.write(0, 36);
+        w.write(0, 64);
+        w.write(0, 64);
+        let stream_info = w.buf.into_boxed_slice();
+
+        let mut params = AudioCodecParameters::new();
+        params.for_codec(CODEC_ID_FLAC).with_extra_data(stream_info);
+        let mut decoder = FlacDecoder::try_new(&params, &Default::default()).unwrap();
+
+        // The first two pairs need Side samples outside the i32 range. The third pair's Side
+        // sample is exactly i32::MIN.
+        let left = [i32::MAX, i32::MIN, -1, 123_456_789];
+        let right = [i32::MIN, i32::MAX, i32::MAX, -987_654_321];
+
+        for (assignment, name) in [(0x8, "left/side"), (0x9, "right/side"), (0xa, "mid/side")] {
+            let frame = encode_32bit_stereo_frame(assignment, &left, &right);
+            let packet = PacketRef::new(0, Timestamp::ZERO, Duration::ZERO, &frame);
+            decoder.decode_ref(&packet).unwrap();
+
+            assert_eq!(decoder.buf.plane(0), Some(&left[..]), "{name} left");
+            assert_eq!(decoder.buf.plane(1), Some(&right[..]), "{name} right");
         }
     }
 }
