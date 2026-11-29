@@ -114,19 +114,13 @@ impl ElementChannel {
 
         let mut mb = self.mb;
         let mut sign_toggle = 0;
-        let mut zero_run_end = 0;
+        let mut i = 0;
 
-        for (i, sample) in out.iter_mut().enumerate() {
-            // If the current sample is within a run of zeros, skip to the next sample since the
-            // output is already zeroed.
-            if i < zero_run_end {
-                continue;
-            }
-
+        while i < out_len {
             let k = lg3a(mb);
             let val = read_rice_code(bs, k.min(self.kb), self.bps)?.wrapping_add(sign_toggle);
 
-            *sample = rice_code_to_signed(val);
+            out[i] = rice_code_to_signed(val);
 
             if val > 0xffff {
                 mb = 0xffff;
@@ -141,9 +135,10 @@ impl ElementChannel {
             }
 
             sign_toggle = 0;
+            i += 1;
 
             // In this special case, a run of zeros is signalled.
-            if mb < 128 && i + 1 < out_len {
+            if mb < 128 && i < out_len {
                 // This subtraction cannot overflow because mb is a u32 and < 128. Therefore, mb
                 // will always have 25 leading zeros.
                 let k = mb.leading_zeros() - 24 + ((mb + 16) >> 6);
@@ -156,7 +151,9 @@ impl ElementChannel {
                 }
 
                 mb = 0;
-                zero_run_end = i + 1 + zeros as usize;
+
+                // Skip the run of zeros since the output is already zeroed.
+                i += zeros as usize;
             }
         }
         Ok(())
