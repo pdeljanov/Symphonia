@@ -239,16 +239,16 @@ fn run_adaptive_fir(coeffs: &mut [i32], shift: u32, num_clip_bits: u32, out: &mu
 
         // Adjust the coefficients if the initial value of the residual was not 0.
         if res != 0 {
-            let iter = coeffs.iter_mut().rev().zip(&out[i - order..i]).enumerate();
+            let past = &out[i - order..i];
 
             // Note the subtle change in operations and signs for the following two cases.
             if res > 0 {
                 // Positive residual case.
-                for (j, (coeff, &sample)) in iter {
+                for (j, &sample) in past.iter().enumerate() {
                     let val = past0 - sample;
                     let sign = val.signum();
 
-                    *coeff -= sign;
+                    coeffs[order - 1 - j] -= sign;
 
                     res -= (1 + j as i32) * ((sign * val) >> shift);
 
@@ -259,11 +259,11 @@ fn run_adaptive_fir(coeffs: &mut [i32], shift: u32, num_clip_bits: u32, out: &mu
             }
             else {
                 // Negative residual case.
-                for (j, (coeff, &sample)) in iter {
+                for (j, &sample) in past.iter().enumerate() {
                     let val = past0 - sample;
                     let sign = val.signum();
 
-                    *coeff += sign;
+                    coeffs[order - 1 - j] += sign;
 
                     res -= (1 + j as i32) * ((-sign * val) >> shift);
 
