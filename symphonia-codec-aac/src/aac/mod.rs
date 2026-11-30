@@ -439,6 +439,8 @@ impl AacDecoder {
                     let _tag = bs.read_bits_leq32(4)?;
                     self.set_pair(cur_pair, cur_ch, false)?;
                     self.pairs[cur_pair].decode_ga_sce(bs, self.m4ainfo.otype)?;
+                    // SBR data following the LFE does not belong to a previous SCE or CPE.
+                    sbr_element = None;
                     cur_pair += 1;
                     cur_ch += 1;
                 }
@@ -503,16 +505,29 @@ impl AacDecoder {
         let num_bits = 8 * count - 4;
 
         // The SBR tool is only used for mono and stereo cores. Otherwise, SBR data is ignored and
-        // the core signal is output.
-        if !matches!(ext_type, EXT_SBR_DATA | EXT_SBR_DATA_CRC)
-            || self.m4ainfo.channels > MAX_SBR_CHANNELS
+        // the core signal is output. SBR data belongs to the SCE or CPE it follows: SBR data that
+        // does not follow one is ignored, and does not signal the use of SBR.
+        let index = if matches!(ext_type, EXT_SBR_DATA | EXT_SBR_DATA_CRC)
+            && self.m4ainfo.channels <= MAX_SBR_CHANNELS
         {
+            let index = sbr_element.take();
+            if index.is_none() {
+                debug!("aac: ignoring sbr data that does not follow an sce or cpe");
+            }
+            index
+        }
+        else {
+            None
+        };
+
+        let Some(index) = index
+        else {
             bs.ignore_bits(4)?;
             for _ in 0..count - 1 {
                 bs.ignore_bits(8)?;
             }
             return Ok(());
-        }
+        };
 
         // The presence of SBR data implicitly signals the use of SBR (1.6.5.2).
         if self.sbr.is_none() {
@@ -530,12 +545,6 @@ impl AacDecoder {
             }
             *last = (bs.read_bits_leq32(4)? << 4) as u8;
         }
-
-        let Some(index) = sbr_element.take()
-        else {
-            debug!("aac: ignoring sbr data that does not follow an sce or cpe");
-            return Ok(());
-        };
 
         let mono_core = self.m4ainfo.channels == 1;
         let sbr_rate = self.m4ainfo.srate.saturating_mul(2);
@@ -1079,28 +1088,43 @@ mod tests {
 
     #[test]
     fn verify_sbr_element_association() {
-        // SBR data that does not follow an SCE or CPE belongs to no element, but still signals
-        // SBR.
+        // SBR data belongs to the SCE or CPE it directly follows (4.5.2.8.2.2). SBR data before the
+        // first SCE belongs to no element: it neither signals SBR nor is decoded.
         let mut dec = new_decoder(layouts::CHANNEL_LAYOUT_MONO);
         let mut w = BitWriter::default();
         put_fill(&mut w, EXT_SBR_DATA, &sbr_sce_payload(true, false));
-        put_sce(&mut w, false);
+        put_sce(&mut w, true);
         decode(&mut dec, &finish(w)).unwrap();
-        assert_output(&dec, 2 * CORE_RATE, 2, 2048);
-        assert!(output(&dec).iter().flatten().all(|&s| s == 0.0));
+        assert_output(&dec, CORE_RATE, 1, 1024);
+        assert!(dec.sbr.is_none());
 
-        // An LFE has no SBR data: SBR data following it belongs to the preceding SCE. The LFE is
-        // upsampled.
+        // SBR data after the SCE signals SBR.
+        decode(&mut dec, &sce_block(true, Some(&sbr_sce_payload(true, false)))).unwrap();
+        assert_output(&dec, 2 * CORE_RATE, 2, 2048);
+
+        // An LFE has no SBR data, and SBR data following it does not belong to the preceding SCE.
+        let mut dec = new_decoder(layouts::CHANNEL_LAYOUT_STEREO);
+        let mut w = BitWriter::default();
+        put_sce(&mut w, false);
+        w.put(3, 3); // ID_LFE
+        w.put(0, 4); // element_instance_tag
+        put_ics(&mut w, true);
+        put_fill(&mut w, EXT_SBR_DATA, &sbr_sce_payload(true, false));
+        decode(&mut dec, &finish(w)).unwrap();
+        assert_output(&dec, CORE_RATE, 2, 1024);
+        assert!(dec.sbr.is_none());
+
+        // With SBR data following the SCE, the LFE is upsampled.
         let mut dec = new_decoder(layouts::CHANNEL_LAYOUT_STEREO);
         for i in 0..4 {
             let mut w = BitWriter::default();
             put_sce(&mut w, false);
-            w.put(3, 3); // ID_LFE
-            w.put(0, 4); // element_instance_tag
-            put_ics(&mut w, true);
             put_fill(&mut w, EXT_SBR_DATA, &sbr_sce_payload(i == 0, false));
             // A second SBR payload for the same element is ignored.
             put_fill(&mut w, EXT_SBR_DATA, &sbr_sce_payload(true, false));
+            w.put(3, 3); // ID_LFE
+            w.put(0, 4); // element_instance_tag
+            put_ics(&mut w, true);
             decode(&mut dec, &finish(w)).unwrap();
             assert_output(&dec, 2 * CORE_RATE, 2, 2048);
 
