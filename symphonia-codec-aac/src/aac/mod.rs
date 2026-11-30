@@ -252,6 +252,12 @@ impl SbrDecoding {
 /// Implements a decoder for Advanced Audio Decoding Low-Complexity (AAC-LC) as defined in
 /// ISO/IEC 13818-7 and ISO/IEC 14496-3, including the Spectral Band Replication (SBR) tool of
 /// High Efficiency AAC (HE-AAC), and the parametric stereo (PS) tool of HE-AAC v2.
+///
+/// If SBR is signalled implicitly, e.g., in an ADTS stream, which has no AudioSpecificConfig, its
+/// use is only known once SBR data is found in the first packet. The decoder then outputs twice
+/// the core sampling rate, and stereo for a mono core, and its codec parameters are updated to
+/// match. The codec parameters before the first packet is decoded describe the core, so the
+/// output should be configured from the decoded audio.
 pub struct AacDecoder {
     m4ainfo: M4AInfo,
     opts: AudioDecoderOptions,
