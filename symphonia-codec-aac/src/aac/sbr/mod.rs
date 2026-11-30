@@ -212,8 +212,9 @@ impl SbrElement {
         }
 
         // The PS tool generates the left and right channels from the monaural X (Annex 8.A.3). It
-        // outputs the monaural signal in both channels in frames without valid ps_data() (Annex
-        // 8.A.1).
+        // outputs the monaural signal in both channels until valid ps_data() is received and after
+        // invalid ps_data() (Annex 8.A.1). A frame without ps_data() holds the stereo parameters
+        // of the previous frame.
         let ps_out = match self.ps.as_deref_mut() {
             Some(ps) => {
                 let ps_data_present = frame.as_ref().is_some_and(|frame| frame.ps_data_present);
