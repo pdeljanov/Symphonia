@@ -610,9 +610,10 @@ impl SbrBitstreamDecoder {
     /// `sbr_rate` is the SBR sampling frequency. If `ps` is provided, ps_data() carried in
     /// sbr_extension() is passed to it.
     ///
-    /// Returns `Ok(None)` until the first SBR header is received. On error, the SBR header and
-    /// frequency band tables are kept, but the history for delta decoding in the time direction is
-    /// discarded.
+    /// Returns `Ok(None)` until the first SBR header is received. On error, the history for delta
+    /// decoding in the time direction is discarded. The SBR header and frequency band tables are
+    /// kept, unless the frequency band tables of a new header cannot be derived: then `Ok(None)` is
+    /// returned until the next valid header is received.
     pub fn decode(
         &mut self,
         payload: &[u8],
@@ -630,6 +631,51 @@ impl SbrBitstreamDecoder {
         }
 
         result
+    }
+
+    /// Determine how the configuration changes for a frame with the SBR header `new_header`, if
+    /// any, at the SBR sampling frequency `fs_sbr`. Returns `None` if no SBR header was received
+    /// yet.
+    fn config_update(
+        &self,
+        new_header: Option<SbrHeader>,
+        fs_sbr: u32,
+    ) -> Result<Option<ConfigUpdate>> {
+        let update = match (&self.config, new_header) {
+            (None, None) => return Ok(None),
+            (None, Some(header)) => ConfigUpdate::Reset(SbrConfig::new(header, fs_sbr)?),
+            (Some(config), Some(header)) => {
+                if header_requires_reset(&config.header, &header) || config.fs_sbr != fs_sbr {
+                    ConfigUpdate::Reset(SbrConfig::new(header, fs_sbr)?)
+                }
+                else if header.bs_limiter_bands != config.header.bs_limiter_bands {
+                    let mut tables = config.tables.clone();
+                    tables.f_table_lim = limiter_table(
+                        header.bs_limiter_bands,
+                        &tables.f_table_low,
+                        tables.kx,
+                        &tables.patches,
+                    )?;
+                    ConfigUpdate::Replace(SbrConfig { header, fs_sbr, tables })
+                }
+                else if header != config.header {
+                    ConfigUpdate::Header(header)
+                }
+                else {
+                    ConfigUpdate::Keep
+                }
+            }
+            (Some(config), None) => {
+                if config.fs_sbr != fs_sbr {
+                    ConfigUpdate::Reset(SbrConfig::new(config.header, fs_sbr)?)
+                }
+                else {
+                    ConfigUpdate::Keep
+                }
+            }
+        };
+
+        Ok(Some(update))
     }
 
     fn decode_frame(
@@ -661,38 +707,17 @@ impl SbrBitstreamDecoder {
 
         let fs_sbr = sbr_sampling_frequency(sbr_rate);
 
-        let update = match (&self.config, new_header) {
+        let update = match self.config_update(new_header, fs_sbr) {
+            Ok(Some(update)) => update,
             // No SBR header was received yet: the frame cannot be decoded.
-            (None, None) => return Ok(None),
-            (None, Some(header)) => ConfigUpdate::Reset(SbrConfig::new(header, fs_sbr)?),
-            (Some(config), Some(header)) => {
-                if header_requires_reset(&config.header, &header) || config.fs_sbr != fs_sbr {
-                    ConfigUpdate::Reset(SbrConfig::new(header, fs_sbr)?)
-                }
-                else if header.bs_limiter_bands != config.header.bs_limiter_bands {
-                    let mut tables = config.tables.clone();
-                    tables.f_table_lim = limiter_table(
-                        header.bs_limiter_bands,
-                        &tables.f_table_low,
-                        tables.kx,
-                        &tables.patches,
-                    )?;
-                    ConfigUpdate::Replace(SbrConfig { header, fs_sbr, tables })
-                }
-                else if header != config.header {
-                    ConfigUpdate::Header(header)
-                }
-                else {
-                    ConfigUpdate::Keep
-                }
-            }
-            (Some(config), None) => {
-                if config.fs_sbr != fs_sbr {
-                    ConfigUpdate::Reset(SbrConfig::new(config.header, fs_sbr)?)
-                }
-                else {
-                    ConfigUpdate::Keep
-                }
+            Ok(None) => return Ok(None),
+            Err(err) => {
+                // The frequency band tables of the new header, or of the current header at a new
+                // sampling frequency, cannot be derived. The encoder no longer uses the previous
+                // tables, so frames without a header must not be decoded with them: SBR is not
+                // used until the next valid header.
+                self.config = None;
+                return Err(err);
             }
         };
 
@@ -1056,6 +1081,35 @@ mod tests {
         dec.reset();
         assert!(dec.header().is_none() && dec.freq_bands().is_none());
         assert!(dec.decode(&buf, len, false, SBR_RATE, None).unwrap().is_none());
+    }
+
+    #[test]
+    fn verify_invalid_header_discards_config() {
+        let mut dec = SbrBitstreamDecoder::new(false);
+        let (buf1, len1) = frame1(false);
+        assert!(dec.decode(&buf1, len1, false, SBR_RATE, None).unwrap().is_some());
+
+        // A header with k2 < k0, so the frequency band tables cannot be derived.
+        let mut w = BitWriter::new_payload(false);
+        w.put_bool(true); // bs_header_flag
+        w.put_bool(true); // bs_amp_res
+        w.put(15, 4); // bs_start_freq: k0 = 32
+        w.put(0, 4); // bs_stop_freq: k2 = 23
+        w.put(0, 3); // bs_xover_band
+        w.put(0, 2); // bs_reserved
+        w.put_bool(false); // bs_header_extra_1
+        w.put_bool(false); // bs_header_extra_2
+        w.put(0, 32);
+        let (buf, len) = w.finish(false);
+        assert!(dec.decode(&buf, len, false, SBR_RATE, None).is_err());
+
+        // The following frames without a header are not decoded with the previous tables.
+        assert!(dec.header().is_none() && dec.freq_bands().is_none());
+        let (buf2, len2) = frame2();
+        assert!(dec.decode(&buf2, len2, false, SBR_RATE, None).unwrap().is_none());
+
+        // The next valid header is used again.
+        assert!(dec.decode(&buf1, len1, false, SBR_RATE, None).unwrap().is_some());
     }
 
     #[test]
