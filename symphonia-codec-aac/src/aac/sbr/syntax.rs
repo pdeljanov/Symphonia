@@ -15,6 +15,7 @@
 mod crc;
 mod grid;
 
+use log::debug;
 use symphonia_core::errors::{Result, decode_error};
 use symphonia_core::io::{BitReaderLtr, FiniteBitStream, ReadBitsLtr};
 
@@ -363,7 +364,8 @@ fn read_extended_data(bs: &mut SbrBitReader<'_>, mut ps: Option<&mut PsDecoder>)
             (EXTENSION_ID_PS, Some(ps)) => {
                 let start = bs.pos();
 
-                ps.read_ps_data(&mut bs.inner, num_bits_left)?;
+                // ps_data() reads at most num_bits_left bits.
+                let result = ps.read_ps_data(&mut bs.inner, num_bits_left);
 
                 // Account for the bits actually read by ps_data().
                 let num_read = bs.pos().saturating_sub(start);
@@ -373,7 +375,18 @@ fn read_extended_data(bs: &mut SbrBitReader<'_>, mut ps: Option<&mut PsDecoder>)
                 }
 
                 num_bits_left -= num_read;
-                ps_data_present = true;
+
+                match result {
+                    Ok(_) => ps_data_present = true,
+                    Err(err) => {
+                        // Invalid PS data only invalidates the stereo parameters. The SBR data
+                        // read before it is still valid, so skip the rest of the extended data
+                        // and keep the frame.
+                        debug!("sbr: ignoring invalid ps data: {}", err);
+                        bs.skip(num_bits_left)?;
+                        num_bits_left = 0;
+                    }
+                }
             }
             _ => {
                 // Unsupported or unused extension: skip the remaining bits.
@@ -1451,6 +1464,22 @@ mod tests {
         });
         let frame = dec.decode(&buf, len, false, SBR_RATE, None).unwrap().unwrap();
         assert!(!frame.ps_data_present);
+
+        // An invalid PS extension (reserved iid_mode) only invalidates the PS data: the SBR data
+        // of the frame is kept.
+        let mut ps = PsDecoder::new();
+        let (buf, len) = sce_frame_with_extension(|w| {
+            w.put_bool(true);
+            w.put(2, 4);
+            w.put(EXTENSION_ID_PS, 2);
+            w.put_bool(true); // enable_ps_header
+            w.put_bool(true); // enable_iid
+            w.put(6, 3); // iid_mode (reserved)
+            w.put(0, 9);
+        });
+        let frame = dec.decode(&buf, len, false, SBR_RATE, Some(&mut ps)).unwrap().unwrap();
+        assert!(!frame.ps_data_present);
+        assert_close(frame.channels[0].e_orig[0][0], 64.0 * 2f64.powi(15));
 
         // An escaped extension size: 15 + 3 bytes, with a reserved extension identifier.
         let (buf, len) = sce_frame_with_extension(|w| {
