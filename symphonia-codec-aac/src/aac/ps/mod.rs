@@ -162,8 +162,10 @@ impl PsDecoder {
     /// frame. `kx_plus_m` is k_x + M of the current SBR frequency band tables. The left and right
     /// 64-band QMF matrices are written to `left` and `right`.
     ///
-    /// If ps_data() was not read successfully for this frame, or the stereo parameters cannot be
-    /// decoded correctly yet (8.6.5.1), both outputs are the monaural input (Annex 8.A.1).
+    /// If the stereo parameters cannot be decoded correctly (8.6.5.1), e.g., before the first
+    /// complete ps_data() element or after an invalid one, both outputs are the monaural input
+    /// (Annex 8.A.1). Otherwise, a frame without ps_data(), e.g., because the SBR data of the
+    /// frame could not be decoded, holds the stereo parameters of the previous frame.
     pub fn process(
         &mut self,
         input: &QmfFrame,
@@ -174,9 +176,17 @@ impl PsDecoder {
     ) {
         let frame_valid = std::mem::replace(&mut self.frame_valid, false);
 
-        if !(ps_data_present && frame_valid && self.syntax.synced) {
+        if !self.syntax.synced {
             self.process_mono(input, left, right);
             return;
+        }
+
+        // Without ps_data() for this frame, hold the parameters of the previous frame as for
+        // ps_data() without parameter positions (8.6.4.6.5).
+        if !(ps_data_present && frame_valid) {
+            let mut held = PsFrame { num_env: 0, ..self.frame };
+            held.params[0] = *self.frame.last_params();
+            self.frame = held;
         }
 
         // The stereo band configuration (Table 8.44). If neither IID nor ICC parameters are
@@ -573,7 +583,7 @@ mod tests {
     #[test]
     fn verify_decorrelator_full_reset() {
         let mut rng = Lcg(19);
-        for skip_ps_data in [false, true] {
+        for invalid_ps_data in [false, true] {
             let mut frames = random_frames(&mut rng, 3, 64);
             // The last frame is silent, including the history of the hybrid filters.
             frames[2] = ZERO_FRAME;
@@ -584,20 +594,26 @@ mod tests {
             let mut left = ZERO_SLOTS;
             let mut right = ZERO_SLOTS;
             for (f, frame) in frames.iter().enumerate() {
-                let present = !(skip_ps_data && f == 1);
-                if present {
-                    let w = ps_data(1, 0, 1, 5, None);
+                let w = ps_data(1, 0, 1, 5, None);
+                let valid = !(invalid_ps_data && f == 1);
+                if valid {
                     read(&mut dec, &w).expect("valid ps_data");
                 }
-                dec.process(frame, present, 64, &mut left, &mut right);
+                else {
+                    // A truncated ps_data() makes the frame mono.
+                    let bytes = w.bytes();
+                    let mut bs = BitReaderLtr::new(&bytes);
+                    assert!(dec.read_ps_data(&mut bs, w.len() - 1).is_err());
+                }
+                dec.process(frame, true, 64, &mut left, &mut right);
                 if f == 1 {
                     assert!(!dec.decorrelator.is_zero_from(0));
                 }
             }
-            // If no ps_data() was present in the previous frame, the de-correlator was reset, and
-            // with a silent input it stays silent.
-            assert_eq!(dec.decorrelator.is_zero_from(0), skip_ps_data);
-            if skip_ps_data {
+            // If the previous frame was output as mono, the de-correlator was reset, and with a
+            // silent input it stays silent.
+            assert_eq!(dec.decorrelator.is_zero_from(0), invalid_ps_data);
+            if invalid_ps_data {
                 assert_eq!(energy(&left) + energy(&right), 0.0);
             }
             else {
@@ -643,6 +659,36 @@ mod tests {
         read(&mut dec, &w).expect("valid ps_data");
         dec.process(&frames[2], true, 64, &mut left, &mut right);
         assert_eq!(max_diff(&left, &frames[2][..NUM_QMF_SLOTS]), 0.0);
+    }
+
+    #[test]
+    fn verify_missing_ps_data_holds_parameters() {
+        let mut rng = Lcg(41);
+        let frames = random_frames(&mut rng, 3, 64);
+
+        // Both decoders receive the same stereo frame. In the following frames, one receives
+        // ps_data() without parameter positions, and the other receives no ps_data() at all.
+        let mut explicit = PsDecoder::new();
+        let mut missing = PsDecoder::new();
+        let (mut l0, mut r0) = (ZERO_SLOTS, ZERO_SLOTS);
+        let (mut l1, mut r1) = (ZERO_SLOTS, ZERO_SLOTS);
+
+        let w = ps_data(1, 5, 1, 3, None);
+        read(&mut explicit, &w).expect("valid ps_data");
+        read(&mut missing, &w).expect("valid ps_data");
+        explicit.process(&frames[0], true, 64, &mut l0, &mut r0);
+        missing.process(&frames[0], true, 64, &mut l1, &mut r1);
+
+        // A missing ps_data() holds the parameters like ps_data() with num_env = 0, so the output
+        // stays stereo and is not interrupted.
+        for frame in &frames[1..] {
+            read(&mut explicit, &ps_data_hold()).expect("valid ps_data");
+            explicit.process(frame, true, 64, &mut l0, &mut r0);
+            missing.process(frame, false, 64, &mut l1, &mut r1);
+            assert_eq!(max_diff(&l0, &l1), 0.0);
+            assert_eq!(max_diff(&r0, &r1), 0.0);
+            assert!(!is_mono(&l1, &r1, frame));
+        }
     }
 
     /// Returns true if the output is the mono input.
