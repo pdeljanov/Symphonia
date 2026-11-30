@@ -188,6 +188,18 @@ impl SbrElement {
     /// whether or not it carried SBR data.
     pub fn process(&mut self, core: &[&[f32]], out: &mut [&mut [f32]]) {
         let frame = self.frame.take();
+
+        // A stream using SBR carries SBR data in every frame. Without SBR data for this frame, the
+        // delta coding in the time direction of the next frame refers to scalefactors that were
+        // not received (4.6.18.3.4), so the history is discarded as for invalid SBR data.
+        if frame.is_none() {
+            if self.synced {
+                debug!("sbr: no sbr data for this frame");
+                self.synced = false;
+            }
+            self.bitstream.flush();
+        }
+
         let header = self.bitstream.header();
         let bands = self.bitstream.freq_bands();
         let reset = frame.as_ref().is_some_and(|frame| frame.reset);
@@ -390,6 +402,38 @@ mod tests {
         c.process(&[], &mut [&mut silent]);
         assert!(silent.iter().all(|&s| s == 0.0));
         c.process(&[&frames[0][..10]], &mut [&mut silent[..5]]);
+    }
+
+    #[test]
+    fn verify_frame_without_sbr_data_discards_history() {
+        use crate::aac::sbr::syntax::tests::{frame1, frame2};
+
+        let core = core_signal(1);
+        let mut element = SbrElement::new(1, false);
+
+        // Start a frame, decode its SBR payload, if any, and process it.
+        let frame = |element: &mut SbrElement, payload: Option<&(Vec<u8>, usize)>| {
+            element.start_frame();
+            let decoded = payload
+                .is_some_and(|(buf, len)| element.decode_payload(buf, *len, false, 44100));
+            let mut out = vec![0.0f32; SBR_FRAME_LEN];
+            element.process(&[&core[..]], &mut [&mut out[..]]);
+            decoded
+        };
+
+        // The second frame is delta coded in the time direction with respect to the first.
+        let (first, second) = (frame1(false), frame2());
+        assert!(frame(&mut element, Some(&first)));
+        assert!(frame(&mut element, Some(&second)));
+
+        // After a frame without SBR data, the second frame refers to scalefactors that were not
+        // received, and cannot be decoded.
+        assert!(!frame(&mut element, None));
+        assert!(!frame(&mut element, Some(&second)));
+
+        // Decoding resumes with a frame that does not depend on previous frames.
+        assert!(frame(&mut element, Some(&first)));
+        assert!(frame(&mut element, Some(&second)));
     }
 
     #[test]

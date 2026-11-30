@@ -769,7 +769,7 @@ impl SbrBitstreamDecoder {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::aac::sbr) mod tests {
     use super::*;
 
     use crate::aac::sbr::types::MAX_ENVELOPES;
@@ -870,7 +870,7 @@ mod tests {
 
     /// A single channel element frame with a header, and a FIXFIX grid with two high frequency
     /// resolution envelopes.
-    fn frame1(crc: bool) -> (Vec<u8>, usize) {
+    pub(in crate::aac::sbr) fn frame1(crc: bool) -> (Vec<u8>, usize) {
         let mut w = BitWriter::new_payload(crc);
         put_header(&mut w, 0);
 
@@ -922,7 +922,7 @@ mod tests {
 
     /// A single channel element frame without header following `frame1`, with a single low
     /// frequency resolution FIXFIX envelope delta coded in time.
-    fn frame2() -> (Vec<u8>, usize) {
+    pub(in crate::aac::sbr) fn frame2() -> (Vec<u8>, usize) {
         let mut w = BitWriter::default();
         w.put_bool(false); // bs_header_flag
         w.put_bool(false); // bs_data_extra
