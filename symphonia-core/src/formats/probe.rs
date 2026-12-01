@@ -426,6 +426,10 @@ impl Probe {
     /// Searches the provided `MediaSourceStream` for a container format. Any metadata that is read
     /// during the search will be queued and attached to the `FormatReader` instance once a
     /// container format is found.
+    ///
+    /// While scanning for a marker, an unexpected end of input or exhaustion of the search limit
+    /// returns [`Error::Unsupported`]. Other errors reading the next byte are returned as
+    /// [`Error::IoError`].
     pub fn probe<'s>(
         &self,
         hint: &Hint,
@@ -552,7 +556,12 @@ impl Probe {
         let mut count = 0;
 
         // Scan the stream byte-by-byte. Shifting each byte through a 2-byte window.
-        while let Ok(byte) = mss.read_byte() {
+        loop {
+            let byte = match mss.read_byte() {
+                Ok(byte) => byte,
+                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(err) => return Err(Error::IoError(err)),
+            };
             win = (win << 8) | u16::from(byte);
 
             count += 1;
@@ -795,4 +804,137 @@ macro_rules! support_metadata {
             anchors: $anchors,
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{self, Cursor, Read};
+
+    struct FailingSource;
+
+    impl Read for FailingSource {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "source failure"))
+        }
+    }
+
+    fn probe_source(
+        probe: &Probe,
+        source: impl MediaSource + 'static,
+    ) -> Result<Box<dyn FormatReader>> {
+        probe.probe(
+            &Hint::new(),
+            MediaSourceStream::new(Box::new(source), Default::default()),
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+    }
+
+    #[test]
+    fn probe_returns_source_error() {
+        let source = crate::io::ReadOnlySource::new(FailingSource);
+        match probe_source(&Probe::new(), source) {
+            Err(Error::IoError(err)) => {
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+                assert_eq!(err.to_string(), "source failure");
+            }
+            _ => panic!("expected source I/O error"),
+        }
+    }
+
+    #[test]
+    fn probe_returns_unsupported_at_eof() {
+        assert!(matches!(
+            probe_source(&Probe::new(), Cursor::new(vec![1, 2])),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn probe_returns_unsupported_at_depth_limit() {
+        let opts = ProbeOptions { max_probe_depth: 2, ..Default::default() };
+        let mut probe = Probe::new_with_options(&opts);
+        probe.register_format::<TestReader>();
+        assert!(matches!(
+            probe_source(&probe, Cursor::new(b"xxTEST".to_vec())),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    struct TestReader<'a> {
+        source: MediaSourceStream<'a>,
+        media_info: crate::formats::MediaInfo,
+        metadata: crate::meta::MetadataLog,
+    }
+
+    impl FormatReader for TestReader<'_> {
+        fn format_info(&self) -> &FormatInfo {
+            &TEST_INFO
+        }
+        fn media_info(&self) -> &crate::formats::MediaInfo {
+            &self.media_info
+        }
+        fn metadata(&mut self) -> crate::meta::Metadata<'_> {
+            self.metadata.metadata()
+        }
+        fn seek(
+            &mut self,
+            _: crate::formats::SeekMode,
+            _: crate::formats::SeekTo,
+        ) -> Result<crate::formats::SeekedTo> {
+            Err(Error::SeekError(crate::errors::SeekErrorKind::Unseekable))
+        }
+        fn tracks(&self) -> &[crate::formats::Track] {
+            &[]
+        }
+        fn next_packet(&mut self) -> Result<Option<crate::packet::Packet>> {
+            Ok(None)
+        }
+        fn into_inner<'s>(self: Box<Self>) -> MediaSourceStream<'s>
+        where
+            Self: 's,
+        {
+            self.source
+        }
+    }
+
+    const TEST_INFO: FormatInfo = FormatInfo {
+        format: crate::formats::FORMAT_ID_NULL,
+        short_name: "test",
+        long_name: "test",
+    };
+
+    impl Scoreable for TestReader<'_> {
+        fn score(_: ScopedStream<&mut MediaSourceStream<'_>>) -> Result<Score> {
+            Ok(Score::Supported(255))
+        }
+    }
+
+    impl<'s> ProbeableFormat<'s> for TestReader<'static> {
+        fn try_probe_new(
+            source: MediaSourceStream<'s>,
+            _: FormatOptions,
+        ) -> Result<Box<dyn FormatReader + 's>> {
+            Ok(Box::new(TestReader {
+                source,
+                media_info: Default::default(),
+                metadata: Default::default(),
+            }))
+        }
+        fn probe_data() -> &'static [ProbeFormatData] {
+            &[ProbeFormatData {
+                info: TEST_INFO,
+                spec: ProbeDataMatchSpec { extensions: &[], mime_types: &[], markers: &[b"TEST"] },
+            }]
+        }
+    }
+
+    #[test]
+    fn probe_selects_matching_format() {
+        let mut probe = Probe::new();
+        probe.register_format::<TestReader>();
+        let reader = probe_source(&probe, Cursor::new(b"TEST".to_vec())).expect("matching reader");
+        assert_eq!(reader.format_info().short_name, "test");
+    }
 }
