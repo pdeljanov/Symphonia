@@ -241,19 +241,26 @@ fn run_check(
     let mut tgt_sample_cnt = 0;
     let mut tgt_sample_pos = 0;
 
-    let samples_per_frame = tgt_inst.samples_per_frame().unwrap_or(1);
-
-    // Samples/frame must match for both decoders.
-    if samples_per_frame != ref_inst.samples_per_frame().unwrap_or(1) {
-        return unsupported_error("target and reference decoder samples per frame mismatch");
-    }
+    let ref_samples_per_frame = ref_inst.samples_per_frame().unwrap_or(1);
 
     let early_fail = 'outer: loop {
         // Decode the next target audio buffer and copy it to the target sample buffer.
-        match tgt_inst.next_audio_buf(opts.keep_going)? {
-            Some(buf) => buf.copy_to_vec_interleaved(&mut tgt_sample_buf),
+        //
+        // The number of channels is taken from the decoded audio rather than the codec parameters.
+        // These may only describe the output after the first packet is decoded, e.g., for AAC with
+        // implicitly signalled SBR and PS.
+        let samples_per_frame = match tgt_inst.next_audio_buf(opts.keep_going)? {
+            Some(buf) => {
+                buf.copy_to_vec_interleaved(&mut tgt_sample_buf);
+                buf.spec().channels().count() as u64
+            }
             None => break 'outer false,
         };
+
+        // Samples/frame must match for both decoders.
+        if samples_per_frame != ref_samples_per_frame {
+            return unsupported_error("target and reference decoder samples per frame mismatch");
+        }
 
         tgt_sample_cnt = tgt_sample_buf.len();
         tgt_sample_pos = 0;
