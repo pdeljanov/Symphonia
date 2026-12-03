@@ -159,8 +159,12 @@ impl FormatReader for MpaReader<'_> {
 
     fn next_packet(&mut self) -> Result<Option<Packet>> {
         let (header, data) = loop {
-            // Read the next MPEG frame.
-            let (header, data) = match read_mpeg_frame(&mut self.reader) {
+            let frame = match crate::trailer::skip_apev2_tag(&mut self.reader) {
+                Ok(true) => continue,
+                Ok(false) => read_mpeg_frame(&mut self.reader),
+                Err(err) => Err(err.into()),
+            };
+            let (header, data) = match frame {
                 Ok(frame) => frame,
                 Err(Error::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
                     // MPEG streams have no well-defined end, so when no more frames can be read,
