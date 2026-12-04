@@ -92,12 +92,50 @@ fn verify_multichannel_common_window_cpe() {
         }
         decode(&mut dec, &finish(w)).unwrap();
 
-        for &speaker in &all_speakers {
-            let samples = dec.buf.plane_by_position(speaker).unwrap();
+        for (i, &speaker_a) in all_speakers.iter().enumerate() {
+            let samples_a = dec.buf.plane_by_position(speaker_a).unwrap();
             assert!(
-                energy(samples) > 0.0,
-                "common_window config={config}, speaker={speaker:?} should be non-silent"
+                energy(samples_a) > 0.0,
+                "common_window config={config}, speaker={speaker_a:?} should be non-silent"
             );
+            for &speaker_b in &all_speakers[i + 1..] {
+                let samples_b = dec.buf.plane_by_position(speaker_b).unwrap();
+                assert_ne!(
+                    samples_a, samples_b,
+                    "common_window config={config}, speakers {speaker_a:?} and {speaker_b:?} produced identical waveforms"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn verify_multichannel_pns_uncorrelated() {
+    for config in 3..=7 {
+        let mut dec = new_decoder_asc(lc_asc(config)).unwrap();
+        let all_speakers: Vec<Position> =
+            elements(config).iter().flat_map(|elem| elem.speakers).copied().collect();
+        let active = all_speakers.iter().copied().fold(Position::empty(), |acc, p| acc | p);
+
+        let mut w = BitWriter::new(Vec::new());
+        for (tag, elem) in elements(config).iter().enumerate() {
+            put_element(&mut w, elem, tag as u32, active, Window::Separate);
+        }
+        decode(&mut dec, &finish(w)).unwrap();
+
+        for (i, &speaker_a) in all_speakers.iter().enumerate() {
+            let samples_a = dec.buf.plane_by_position(speaker_a).unwrap();
+            assert!(
+                energy(samples_a) > 0.0,
+                "config={config}, speaker={speaker_a:?} should be non-silent"
+            );
+            for &speaker_b in &all_speakers[i + 1..] {
+                let samples_b = dec.buf.plane_by_position(speaker_b).unwrap();
+                assert_ne!(
+                    samples_a, samples_b,
+                    "config={config}, speakers {speaker_a:?} and {speaker_b:?} produced identical PNS noise"
+                );
+            }
         }
     }
 }
