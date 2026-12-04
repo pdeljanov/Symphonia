@@ -319,6 +319,8 @@ impl Channels {
 
     /// Gets the canonical buffer index of a positioned channel given a set of positioned channels.
     ///
+    /// Returns `None` if the channels are not positioned, or if `pos` is not one of them.
+    ///
     /// # Panics
     ///
     /// Panics if `pos` contains more than one position.
@@ -327,7 +329,7 @@ impl Channels {
         assert!(pos.bits().count_ones() == 1, "more than one channel position specified");
 
         match self {
-            Channels::Positioned(positions) => {
+            Channels::Positioned(positions) if positions.contains(pos) => {
                 // A channel position mask containing all positions that trail the selected
                 // position.
                 let trailing = positions.bits() & (pos.bits() - 1);
@@ -1254,4 +1256,38 @@ pub mod layouts {
     /// * Rear right
     /// * Low-frequency effects
     pub const CHANNEL_LAYOUT_OGG_7P1: Channels = CHANNEL_LAYOUT_7P1;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Channels, Position, layouts};
+
+    #[test]
+    fn verify_get_canonical_index_for_positioned_channel() {
+        let channels = layouts::CHANNEL_LAYOUT_5P1;
+
+        // Planes are ordered by position bit.
+        for (idx, pos) in [
+            Position::FRONT_LEFT,
+            Position::FRONT_RIGHT,
+            Position::FRONT_CENTER,
+            Position::LFE1,
+            Position::REAR_LEFT,
+            Position::REAR_RIGHT,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(channels.get_canonical_index_for_positioned_channel(pos), Some(idx));
+        }
+
+        // Positions outside the layout have no index, even if one would be in range.
+        assert_eq!(channels.get_canonical_index_for_positioned_channel(Position::SIDE_LEFT), None);
+        let channels = Channels::Positioned(Position::FRONT_LEFT | Position::REAR_LEFT);
+        assert_eq!(channels.get_canonical_index_for_positioned_channel(Position::LFE1), None);
+
+        // Non-positioned channels have no index.
+        let channels = Channels::Discrete(2);
+        assert_eq!(channels.get_canonical_index_for_positioned_channel(Position::FRONT_LEFT), None);
+    }
 }
