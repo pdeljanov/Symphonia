@@ -519,6 +519,12 @@ impl<'s> MpaReader<'s> {
         // The total duration of the track.
         let total_dur = u128::from(max_ts.abs_delta(min_ts).get());
 
+        // A track with no duration, or with no audio bytes remaining, has no meaningful
+        // byte-to-timestamp mapping. Coarse seeking such a track would divide by zero.
+        if total_dur == 0 || audio_byte_len == 0 {
+            return seek_error(SeekErrorKind::Unseekable);
+        }
+
         // Calculate, roughly, the byte position of where the MPEG frame containing the required
         // timestamp should be in the media source stream relative to the start of the audio data.
         let seek_pos_rel =
@@ -1050,6 +1056,8 @@ mod tests {
     use super::*;
     use crate::common::{ChannelMode, Emphasis, MpegVersion};
 
+    use std::io::Cursor;
+
     #[test]
     fn test_is_maybe_info_tag_with_crc() {
         let header = FrameHeader {
@@ -1108,5 +1116,34 @@ mod tests {
 
         // Ensure the heuristic returns true even if a non-zero CRC is present.
         assert!(is_maybe_vbri_tag(&buf, &header));
+    }
+
+    /// Build a single MPEG-1 Layer III frame whose Info tag declares zero frames with no
+    /// encoder delay or padding, so the track duration is zero.
+    fn zero_duration_track() -> Vec<u8> {
+        // MPEG-1 Layer III, 128 kbps, 44.1 kHz, stereo. Frame length is 417 bytes and the
+        // side information is 32 bytes, so the Info tag starts at offset 36.
+        let mut frame = vec![0u8; 417];
+        frame[0..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x00]);
+        frame[36..40].copy_from_slice(b"Info");
+        frame[40..44].copy_from_slice(&1u32.to_be_bytes()); // Frame count present.
+        frame[44..48].copy_from_slice(&0u32.to_be_bytes()); // Zero frames.
+        frame
+    }
+
+    #[test]
+    fn coarse_seek_on_zero_duration_track_returns_error() {
+        let mss = MediaSourceStream::new(
+            Box::new(Cursor::new(zero_duration_track())),
+            Default::default(),
+        );
+        let mut reader = MpaReader::try_new(mss, FormatOptions::default()).unwrap();
+
+        assert_eq!(reader.tracks()[0].duration, Some(Duration::from(0u32)));
+
+        let result = reader
+            .seek(SeekMode::Coarse, SeekTo::Timestamp { ts: Timestamp::from(0), track_id: 0 });
+
+        assert!(matches!(result, Err(Error::SeekError(SeekErrorKind::Unseekable))));
     }
 }
