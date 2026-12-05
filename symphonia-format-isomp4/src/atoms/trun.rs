@@ -47,25 +47,9 @@ impl TrunAtom {
         self.flags & TrunAtom::SAMPLE_DURATION_PRESENT != 0
     }
 
-    // Indicates if the duration of the first sample is provided.
-    pub fn is_first_sample_duration_present(&self) -> bool {
-        match self.first_sample_flags {
-            Some(flags) => flags & TrunAtom::FIRST_SAMPLE_FLAGS_PRESENT != 0,
-            None => false,
-        }
-    }
-
     /// Indicates if sample sizes are provided.
     pub fn is_sample_size_present(&self) -> bool {
         self.flags & TrunAtom::SAMPLE_SIZE_PRESENT != 0
-    }
-
-    /// Indicates if the size for the first sample is provided.
-    pub fn is_first_sample_size_present(&self) -> bool {
-        match self.first_sample_flags {
-            Some(flags) => flags & TrunAtom::SAMPLE_SIZE_PRESENT != 0,
-            None => false,
-        }
     }
 
     /// Indicates if sample flags are provided.
@@ -86,16 +70,9 @@ impl TrunAtom {
             self.total_sample_duration
         }
         else {
-            // The duration of all samples in the track fragment are not explictly known.
-            if self.sample_count > 0 && self.is_first_sample_duration_present() {
-                // The first sample has an explictly recorded duration.
-                u64::from(self.sample_duration[0])
-                    + u64::from(self.sample_count - 1) * u64::from(default_dur)
-            }
-            else {
-                // All samples have the default duration.
-                u64::from(self.sample_count) * u64::from(default_dur)
-            }
+            // The duration of all samples in the track fragment are not explicitly known,
+            // so all samples have the default duration.
+            u64::from(self.sample_count) * u64::from(default_dur)
         }
     }
 
@@ -103,10 +80,6 @@ impl TrunAtom {
     pub fn total_size(&self, default_size: u32) -> u64 {
         if self.is_sample_size_present() {
             self.total_sample_size
-        }
-        else if self.sample_count > 0 && self.is_first_sample_size_present() {
-            u64::from(self.sample_size[0])
-                + u64::from(self.sample_count - 1) * u64::from(default_size)
         }
         else {
             u64::from(self.sample_count) * u64::from(default_size)
@@ -136,15 +109,8 @@ impl TrunAtom {
         }
         else {
             // The duration of all samples in the track fragment are not unique.
-            let ts = if sample_num_rel > 0 && self.is_first_sample_duration_present() {
-                // The first sample has a unique duration.
-                u64::from(self.sample_duration[0])
-                    + u64::from(sample_num_rel - 1) * u64::from(default_dur)
-            }
-            else {
-                // Zero or more samples with identical durations.
-                u64::from(sample_num_rel) * u64::from(default_dur)
-            };
+            // Zero or more samples with identical durations.
+            let ts = u64::from(sample_num_rel) * u64::from(default_dur);
 
             (ts, default_dur)
         }
@@ -157,9 +123,6 @@ impl TrunAtom {
 
         if self.is_sample_size_present() {
             self.sample_size[sample_num_rel as usize]
-        }
-        else if sample_num_rel == 0 && self.is_first_sample_size_present() {
-            self.sample_size[0]
         }
         else {
             default_size
@@ -186,16 +149,8 @@ impl TrunAtom {
             (offset, self.sample_size[sample_num_rel as usize])
         }
         else {
-            // The size of all samples in the track are not unique.
-            let offset = if sample_num_rel > 0 && self.is_first_sample_size_present() {
-                // The first sample has a unique size.
-                u64::from(self.sample_size[0])
-                    + u64::from(sample_num_rel - 1) * u64::from(default_size)
-            }
-            else {
-                // Zero or more identically sized samples.
-                u64::from(sample_num_rel) * u64::from(default_size)
-            };
+            // Zero or more identically sized samples.
+            let offset = u64::from(sample_num_rel) * u64::from(default_size);
 
             (offset, default_size)
         }
@@ -219,19 +174,6 @@ impl TrunAtom {
             }
         }
         else {
-            if self.sample_count > 0 && self.is_first_sample_duration_present() {
-                // The first sample duration is unique.
-                let first_sample_dur = u64::from(self.sample_duration[0]);
-
-                if ts_delta >= first_sample_dur {
-                    ts_delta -= first_sample_dur;
-                    sample_num += 1;
-                }
-                else {
-                    ts_delta -= ts_delta;
-                }
-            }
-
             sample_num += ts_delta.checked_div(u64::from(default_dur)).unwrap_or(0) as u32;
         }
 
@@ -307,5 +249,46 @@ impl Atom for TrunAtom {
             total_sample_size,
             total_sample_duration,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TrunAtom;
+
+    fn trun(flags: u32, sample_count: u32, first_sample_flags: Option<u32>) -> TrunAtom {
+        TrunAtom {
+            flags,
+            data_offset: None,
+            sample_count,
+            first_sample_flags,
+            sample_duration: Vec::new(),
+            sample_size: Vec::new(),
+            sample_flags: Vec::new(),
+            total_sample_size: 0,
+            total_sample_duration: 0,
+        }
+    }
+
+    #[test]
+    fn first_sample_flags_does_not_imply_a_duration() {
+        // `first_sample_flags` holds sample flags, not a per-sample duration. A value
+        // whose bits overlap a trun presence flag must not make the timing helpers
+        // index the empty duration array.
+        let atom = trun(TrunAtom::FIRST_SAMPLE_FLAGS_PRESENT, 1, Some(0x4));
+
+        assert_eq!(atom.total_duration(100), 100);
+        assert_eq!(atom.sample_timing(0, 100), (0, 100));
+        assert_eq!(atom.ts_sample(50, 100), 0);
+    }
+
+    #[test]
+    fn first_sample_flags_does_not_imply_a_size() {
+        // 0x200 overlaps the trun sample-size-present flag.
+        let atom = trun(TrunAtom::FIRST_SAMPLE_FLAGS_PRESENT, 1, Some(0x200));
+
+        assert_eq!(atom.total_size(10), 10);
+        assert_eq!(atom.sample_size(0, 10), 10);
+        assert_eq!(atom.sample_offset(0, 10), (0, 10));
     }
 }
