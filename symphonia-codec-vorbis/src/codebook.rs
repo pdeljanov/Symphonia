@@ -37,14 +37,28 @@ fn lookup1_values(entries: u32, dimensions: u16) -> u32 {
         return 0;
     }
 
-    // (value ^ dimensions) <= entries
-    // [(value ^ dimensions) ^ (1 / dimensions)] = lower[entries ^ (1 / dimensions)]
-    // value = lower[entries ^ (1 / dimensions)]
-    let value = (entries as f32).powf(1.0f32 / f32::from(dimensions)).floor() as u32;
+    let dimensions = u32::from(dimensions);
 
-    assert!(value.pow(u32::from(dimensions)) <= entries);
+    // Find the greatest `value` for which `value ^ dimensions <= entries`, as defined in
+    // section 9.2.3 of the Vorbis I specification. Searching in `u64` with checked
+    // arithmetic avoids both the overflow in `value ^ dimensions` and any rounding error
+    // from estimating the root in `f32` for hostile codebooks.
+    let mut lo = 0u64;
+    let mut hi = u64::from(entries) + 1;
 
-    value
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+
+        if mid.checked_pow(dimensions).is_some_and(|pow| pow <= u64::from(entries)) {
+            lo = mid;
+        }
+        else {
+            hi = mid;
+        }
+    }
+
+    // `lo` is bounded by `entries`, which is a `u32`.
+    lo as u32
 }
 
 /// As defined in section 3.2.1 of the Vorbis I specification.
@@ -343,7 +357,12 @@ impl VorbisCodebook {
                 // Lookup type is either 1 or 2 as per outer match.
                 let lookup_values = match lookup_type {
                     1 => lookup1_values(codebook_entries, codebook_dimensions),
-                    2 => codebook_entries * u32::from(codebook_dimensions),
+                    2 => match codebook_entries.checked_mul(u32::from(codebook_dimensions)) {
+                        Some(values) => values,
+                        None => {
+                            return decode_error("vorbis: codebook lookup values overflow");
+                        }
+                    },
                     _ => unreachable!(),
                 };
 
