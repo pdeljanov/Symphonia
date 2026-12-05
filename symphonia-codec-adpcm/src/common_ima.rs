@@ -40,10 +40,46 @@ impl AdpcmImaBlockStatus {
         let step = IMA_STEP_TABLE[self.step_index as usize];
         let sign = (nibble & 0x08) != 0;
         let delta = (nibble & 0x07) as i32;
-        let diff = ((2 * delta + 1) * step) >> 3;
+        // Build the magnitude from shifted copies of the step size, truncating each term on its
+        // own, as the IMA reference algorithm does. Multiplying first and shifting once rounds
+        // differently and drifts from that output on the same stream.
+        let mut diff = step >> 3;
+        if delta & 0x04 != 0 {
+            diff += step;
+        }
+        if delta & 0x02 != 0 {
+            diff += step >> 1;
+        }
+        if delta & 0x01 != 0 {
+            diff += step >> 2;
+        }
         let predictor = if sign { self.predictor - diff } else { self.predictor + diff };
         self.predictor = clamp_i16(predictor) as i32;
         self.step_index = (self.step_index + IMA_INDEX_TABLE[nibble as usize]).clamp(0, 88);
         from_i16_shift!(self.predictor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The IMA reference expansion builds the magnitude from shifted copies of the step size, so
+    /// each term truncates on its own. These are the samples it produces for predictor 0, step
+    /// index 0 and the nibbles 1, 1, 7, 2, 15, 8, 0, 0. Computing `((2 * delta + 1) * step) >> 3`
+    /// instead rounds up and drifts by up to 4 LSB, starting at the first nibble.
+    #[test]
+    fn ima_expand_nibble_matches_reference() {
+        let mut status = AdpcmImaBlockStatus { predictor: 0, step_index: 0 };
+        let mut got = vec![status.predictor];
+
+        for byte in [0x11u8, 0x27, 0x8f, 0x00] {
+            status.expand_nibble(byte, Nibble::Lower);
+            got.push(status.predictor);
+            status.expand_nibble(byte, Nibble::Upper);
+            got.push(status.predictor);
+        }
+
+        assert_eq!(got, [0, 1, 2, 13, 23, -2, -5, -2, 1]);
     }
 }
