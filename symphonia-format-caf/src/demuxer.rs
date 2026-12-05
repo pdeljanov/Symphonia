@@ -16,7 +16,7 @@ use symphonia_core::{
     codecs::{
         CodecParameters,
         audio::{
-            well_known::{CODEC_ID_AAC, CODEC_ID_ALAC},
+            well_known::{CODEC_ID_AAC, CODEC_ID_ADPCM_IMA_QT, CODEC_ID_ALAC},
             *,
         },
     },
@@ -386,8 +386,16 @@ impl<'s> CafReader<'s> {
         desc: &AudioDescription,
         codec_params: &mut AudioCodecParameters,
     ) -> Result<()> {
+        let codec_id = desc.codec_id()?;
+
+        // IMA-QuickTime packets always contain exactly 64 frames. The decoder always writes a
+        // 64-sample block, so a different packet size would overflow its output buffer.
+        if codec_id == CODEC_ID_ADPCM_IMA_QT && desc.frames_per_packet != 64 {
+            return decode_error("caf: invalid frames per packet for IMA ADPCM");
+        }
+
         codec_params
-            .for_codec(desc.codec_id()?)
+            .for_codec(codec_id)
             .with_sample_rate(desc.sample_rate as u32)
             .with_bits_per_sample(desc.bits_per_channel)
             .with_bits_per_coded_sample((desc.bytes_per_packet * 8) / desc.channels_per_frame);
