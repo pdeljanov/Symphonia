@@ -461,12 +461,24 @@ impl ChapterGroupBuilder {
 
     /// Build a chapter group from the added ID3v2 table of contents and chapters.
     fn build(mut self) -> Option<ChapterGroup> {
+        /// The maximum depth of a table of contents hierarchy. A maliciously long `CTOC` chain
+        /// would otherwise exhaust the stack during the depth-first traversal below.
+        const MAX_TOC_DEPTH: usize = 16;
+
         /// Depth-first traversal of TOC elements to build the chapter hierarchy.
         fn dfs(
             id: &str,
+            depth: usize,
+            depth_exceeded: &mut bool,
             tocs: &mut HashMap<String, Id3v2TableOfContents>,
             chaps: &mut HashMap<String, Id3v2Chapter>,
         ) -> Option<ChapterGroup> {
+            if depth == 0 {
+                debug!("id3v2: toc nesting exceeds maximum depth");
+                *depth_exceeded = true;
+                return None;
+            }
+
             // Attempt to remove the TOC with the provided TOC ID. If it was removed, create a
             // chapter group from it.
             tocs.remove(id).map(|toc| {
@@ -481,7 +493,9 @@ impl ChapterGroupBuilder {
                         // Item is a chapter.
                         parent.items.push(ChapterGroupItem::Chapter(chap.chapter));
                     }
-                    else if let Some(child) = dfs(&child_id, tocs, chaps) {
+                    else if let Some(child) =
+                        dfs(&child_id, depth - 1, depth_exceeded, tocs, chaps)
+                    {
                         // Item is a TOC.
                         parent.items.push(ChapterGroupItem::Group(child));
                     }
@@ -500,8 +514,17 @@ impl ChapterGroupBuilder {
             return None;
         }
 
+        let mut depth_exceeded = false;
+
         // Build a chapter group starting at top-level table of contents (TOC), if one exists.
-        let top = self.root_toc_id.and_then(|toc_id| dfs(&toc_id, &mut self.tocs, &mut self.chaps));
+        let top = self.root_toc_id.and_then(|toc_id| {
+            dfs(&toc_id, MAX_TOC_DEPTH, &mut depth_exceeded, &mut self.tocs, &mut self.chaps)
+        });
+
+        if depth_exceeded {
+            debug!("id3v2: dropping chapter group due to excessive nesting");
+            return None;
+        }
 
         // After building the chapter group from the top-level TOC, any remaining TOC elements are
         // unreferenced. The behaviour in this case is not specified by the standard. Therefore,
