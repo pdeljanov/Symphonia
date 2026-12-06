@@ -20,6 +20,7 @@ mod header;
 
 // Demuxer module.
 mod demuxer;
+mod trailer;
 
 // Decoder modules.
 #[cfg(any(feature = "mp1", feature = "mp2", feature = "mp3"))]
