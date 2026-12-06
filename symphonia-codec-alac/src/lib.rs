@@ -114,19 +114,13 @@ impl ElementChannel {
 
         let mut mb = self.mb;
         let mut sign_toggle = 0;
-        let mut zero_run_end = 0;
+        let mut i = 0;
 
-        for (i, sample) in out.iter_mut().enumerate() {
-            // If the current sample is within a run of zeros, skip to the next sample since the
-            // output is already zeroed.
-            if i < zero_run_end {
-                continue;
-            }
-
+        while i < out_len {
             let k = lg3a(mb);
             let val = read_rice_code(bs, k.min(self.kb), self.bps)?.wrapping_add(sign_toggle);
 
-            *sample = rice_code_to_signed(val);
+            out[i] = rice_code_to_signed(val);
 
             if val > 0xffff {
                 mb = 0xffff;
@@ -141,9 +135,10 @@ impl ElementChannel {
             }
 
             sign_toggle = 0;
+            i += 1;
 
             // In this special case, a run of zeros is signalled.
-            if mb < 128 && i + 1 < out_len {
+            if mb < 128 && i < out_len {
                 // This subtraction cannot overflow because mb is a u32 and < 128. Therefore, mb
                 // will always have 25 leading zeros.
                 let k = mb.leading_zeros() - 24 + ((mb + 16) >> 6);
@@ -156,7 +151,9 @@ impl ElementChannel {
                 }
 
                 mb = 0;
-                zero_run_end = i + 1 + zeros as usize;
+
+                // Skip the run of zeros since the output is already zeroed.
+                i += zeros as usize;
             }
         }
         Ok(())
@@ -197,70 +194,82 @@ impl ElementChannel {
             out[i] = clip_msbs(out[i].wrapping_add(out[i - 1]), num_clip_bits);
         }
 
-        // Do the prediction.
-        //
-        // TODO: Orders for 4 and 8 are special-cased in the reference decoder. Consider using
-        // optimized versions for those cases like the FLAC decoder does.
-        for i in 1 + order..out.len() {
-            // Value of the output sample before prediction (the residual or difference).
-            let mut res = out[i];
+        // Do the prediction. The common orders of 4 and 8 are dispatched separately so that the
+        // filter is specialized for a constant order.
+        let coeffs = &mut self.lpc_coeffs;
 
-            // Value of the sample preceeding the first past sample.
-            let past0 = out[i - order - 1];
+        match order {
+            4 => run_adaptive_fir(&mut coeffs[..4], self.shift, num_clip_bits, out),
+            8 => run_adaptive_fir(&mut coeffs[..8], self.shift, num_clip_bits, out),
+            _ => run_adaptive_fir(&mut coeffs[..order], self.shift, num_clip_bits, out),
+        }
 
-            // Run the FIR filter.
-            let sum = self.lpc_coeffs[..order]
-                .iter()
-                .rev()
-                .zip(&out[i - order..i])
-                .map(|(&coeff, &s)| coeff.wrapping_mul(s - past0))
-                .fold(0i32, |sum, s| sum.wrapping_add(s));
+        Ok(())
+    }
+}
 
-            // Rewrite `1 << (self.shift - 1)` as `(1 << self.shift) >> 1` to prevent overflowing
-            // when shift is 0.
-            let val = (sum.wrapping_add((1 << self.shift) >> 1)) >> self.shift;
-            out[i] = clip_msbs(out[i].wrapping_add(past0).wrapping_add(val), num_clip_bits);
+/// Runs the adaptive FIR prediction filter with the coefficients `coeffs` over `out`, starting
+/// after the warm-up samples.
+#[inline(always)]
+fn run_adaptive_fir(coeffs: &mut [i32], shift: u32, num_clip_bits: u32, out: &mut [i32]) {
+    let order = coeffs.len();
 
-            // Adjust the coefficients if the initial value of the residual was not 0.
-            if res != 0 {
-                let iter =
-                    self.lpc_coeffs[..order].iter_mut().rev().zip(&out[i - order..i]).enumerate();
+    for i in 1 + order..out.len() {
+        // Value of the output sample before prediction (the residual or difference).
+        let mut res = out[i];
 
-                // Note the subtle change in operations and signs for the following two cases.
-                if res > 0 {
-                    // Positive residual case.
-                    for (j, (coeff, &sample)) in iter {
-                        let val = past0 - sample;
-                        let sign = val.signum();
+        // Value of the sample preceeding the first past sample.
+        let past0 = out[i - order - 1];
 
-                        *coeff -= sign;
+        // Run the FIR filter.
+        let sum = coeffs
+            .iter()
+            .rev()
+            .zip(&out[i - order..i])
+            .map(|(&coeff, &s)| coeff.wrapping_mul(s - past0))
+            .fold(0i32, |sum, s| sum.wrapping_add(s));
 
-                        res -= (1 + j as i32) * ((sign * val) >> self.shift);
+        // Rewrite `1 << (shift - 1)` as `(1 << shift) >> 1` to prevent overflowing
+        // when shift is 0.
+        let val = (sum.wrapping_add((1 << shift) >> 1)) >> shift;
+        out[i] = clip_msbs(out[i].wrapping_add(past0).wrapping_add(val), num_clip_bits);
 
-                        if res <= 0 {
-                            break;
-                        }
+        // Adjust the coefficients if the initial value of the residual was not 0.
+        if res != 0 {
+            let past = &out[i - order..i];
+
+            // Note the subtle change in operations and signs for the following two cases.
+            if res > 0 {
+                // Positive residual case.
+                for (j, &sample) in past.iter().enumerate() {
+                    let val = past0 - sample;
+                    let sign = val.signum();
+
+                    coeffs[order - 1 - j] -= sign;
+
+                    res -= (1 + j as i32) * ((sign * val) >> shift);
+
+                    if res <= 0 {
+                        break;
                     }
                 }
-                else {
-                    // Negative residual case.
-                    for (j, (coeff, &sample)) in iter {
-                        let val = past0 - sample;
-                        let sign = val.signum();
+            }
+            else {
+                // Negative residual case.
+                for (j, &sample) in past.iter().enumerate() {
+                    let val = past0 - sample;
+                    let sign = val.signum();
 
-                        *coeff += sign;
+                    coeffs[order - 1 - j] += sign;
 
-                        res -= (1 + j as i32) * ((-sign * val) >> self.shift);
+                    res -= (1 + j as i32) * ((-sign * val) >> shift);
 
-                        if res >= 0 {
-                            break;
-                        }
+                    if res >= 0 {
+                        break;
                     }
                 }
             }
         }
-
-        Ok(())
     }
 }
 
