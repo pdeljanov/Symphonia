@@ -213,6 +213,14 @@ impl Atom for AudioSampleEntry {
                 // Version 0.
                 if is_pcm_codec {
                     entry.codec_id = pcm_codec_id(header.atom_type);
+
+                    // `lpcm` only defines its codec parameters in a version 2 sample
+                    // entry. Reject versions that do not map to a known PCM codec
+                    // instead of panicking in `bytes_per_pcm_sample`.
+                    if entry.codec_id == CODEC_ID_NULL_AUDIO {
+                        return decode_error("isomp4: invalid sample entry version for codec");
+                    }
+
                     let bits_per_sample = 8 * bytes_per_pcm_sample(entry.codec_id);
 
                     // Validate the codec-derived bytes-per-sample equals the declared
@@ -246,6 +254,11 @@ impl Atom for AudioSampleEntry {
 
                 if is_pcm_codec {
                     entry.codec_id = pcm_codec_id(header.atom_type);
+
+                    if entry.codec_id == CODEC_ID_NULL_AUDIO {
+                        return decode_error("isomp4: invalid sample entry version for codec");
+                    }
+
                     let codec_bytes_per_sample = bytes_per_pcm_sample(entry.codec_id);
 
                     // Validate the codec-derived bytes-per-sample equals the declared
