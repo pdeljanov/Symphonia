@@ -5,12 +5,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use std::cmp::min;
-use std::convert::TryInto;
-use std::io;
+use alloc::vec::Vec;
+use core::cmp::min;
+use core::convert::TryInto;
 
 use symphonia_core::errors::{Error, Result, decode_error};
-use symphonia_core::io::{BitReaderRtl, ReadBitsRtl};
+use symphonia_core::io::{BitReaderRtl, ReadBitsRtl, is_end_of_bitstream};
 
 use super::DspChannel;
 use super::codebook::VorbisCodebook;
@@ -157,9 +157,8 @@ impl Residue {
         // Read the residue, and ignore end-of-bitstream errors which are legal.
         match result {
             Ok(_) => (),
-            // An end-of-bitstream error is classified under ErrorKind::Other. This condition
-            // should not be treated as an error.
-            Err(Error::IoError(ref e)) if e.kind() == io::ErrorKind::Other => (),
+            // An end-of-bitstream error should not be treated as an error.
+            Err(Error::IoError(ref e)) if is_end_of_bitstream(e) => (),
             Err(e) => return Err(e),
         };
 

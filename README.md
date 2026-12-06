@@ -195,6 +195,17 @@ Basic usage examples may be found [`here`](https://github.com/pdeljanov/Symphoni
 
 For a more complete application, see [`symphonia-play`](https://github.com/pdeljanov/Symphonia/blob/main/symphonia-play), a simple music player.
 
+## Embedding without the Standard Library
+
+Symphonia also builds in `no_std` environments by disabling default features and enabling the codecs and formats you need:
+
+```toml
+[dependencies]
+symphonia = { version = "0.6", default-features = false, features = ["vorbis", "ogg"] }
+```
+
+`no_std` builds require `alloc` and are intended for embedded and `wasm32-unknown-unknown` targets. The `std` feature is enabled by default; disabling default features selects a `no_std` build.
+
 ## Tools
 
 Symphonia provides the following tools for debugging purposes:

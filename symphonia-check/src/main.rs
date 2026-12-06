@@ -22,7 +22,7 @@ use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::{Error, Result, unsupported_error};
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
-use symphonia::core::io::{MediaSourceStream, ReadOnlySource};
+use symphonia::core::io::{MediaSourceStream, ReadOnlySource, is_eof};
 use symphonia::core::meta::MetadataOptions;
 
 use clap::{Arg, ArgAction};
@@ -188,7 +188,7 @@ impl DecoderInstance {
             let packet = match self.format.next_packet() {
                 Ok(Some(packet)) => packet,
                 Ok(None) => return Ok(None),
-                Err(Error::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                Err(Error::IoError(err)) if is_eof(&err) => {
                     // WavReader will always return an UnexpectedEof when it ends because the
                     // reference decoder is piping the decoded audio and cannot write out the
                     // actual length of the media. Treat UnexpectedEof as the end of the stream.

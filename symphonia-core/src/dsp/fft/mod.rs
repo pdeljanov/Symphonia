@@ -24,17 +24,12 @@ mod no_simd;
 )))]
 pub use no_simd::*;
 
-// WORKAROUND: When SIMD is enabled, lazy_static becomes an unused dependency since it is only used
-// in the no-SIMD FFT implementation.
-#[cfg(any(feature = "opt-simd-sse", feature = "opt-simd-avx", feature = "opt-simd-neon"))]
-use lazy_static as _;
-
 /// The maximum supported FFT size.
 pub const MAX_SIZE: usize = 1 << 16;
 
 #[cfg(test)]
 mod tests {
-    use std::f64;
+    use core::f64;
 
     use super::{Fft, Ifft};
     use crate::dsp::complex::Complex;

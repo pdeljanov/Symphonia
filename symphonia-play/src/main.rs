@@ -21,7 +21,7 @@ use symphonia::core::codecs::audio::{AudioDecoderOptions, FinalizeResult};
 use symphonia::core::errors::{Error, Result};
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
-use symphonia::core::io::{MediaSource, MediaSourceStream, ReadOnlySource};
+use symphonia::core::io::{IoError, MediaSource, MediaSourceStream, ReadOnlySource};
 use symphonia::core::meta::{MetadataOptions, Visual};
 use symphonia::core::units::{Duration, Time, Timestamp};
 
@@ -454,7 +454,7 @@ fn play_track(
 
                     // Try to open the audio output.
                     audio_output.replace(output::try_open(decoded.spec(), duration).map_err(
-                        |_| Error::IoError(std::io::Error::other("failed to open audio output")),
+                        |_| Error::IoError(IoError::other("failed to open audio output")),
                     )?);
                 }
                 else {
@@ -475,7 +475,7 @@ fn play_track(
 
                     if let Some(audio_output) = audio_output {
                         audio_output.write(decoded).map_err(|_| {
-                            Error::IoError(std::io::Error::other("failed to write audio output"))
+                            Error::IoError(IoError::other("failed to write audio output"))
                         })?;
                     }
                 }
