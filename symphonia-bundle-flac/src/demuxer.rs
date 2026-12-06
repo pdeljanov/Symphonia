@@ -449,3 +449,94 @@ fn read_stream_info_block<B: ReadBytes + FiniteStream>(
 
     Ok(track)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use symphonia_core::checksum::{Crc8Ccitt, Crc16Ansi};
+    use symphonia_core::formats::prelude::*;
+    use symphonia_core::io::{MediaSourceStream, Monitor};
+    use symphonia_core::units::Timestamp;
+
+    use super::FlacReader;
+
+    fn make_test_flac(num_frames: u8) -> Vec<u8> {
+        let block_size: u16 = 192;
+        let sample_rate: u32 = 8_000;
+        let channels_minus_1: u32 = 0;
+        let bps_minus_1: u32 = 15;
+        let total_samples: u64 = u64::from(num_frames) * u64::from(block_size);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"fLaC");
+        // Last metadata block (bit 7), STREAMINFO (type 0), length 34.
+        out.extend_from_slice(&[0x80, 0x00, 0x00, 0x22]);
+        out.extend_from_slice(&block_size.to_be_bytes());
+        out.extend_from_slice(&block_size.to_be_bytes());
+        out.extend_from_slice(&[0; 6]); // min/max frame size unknown
+
+        let packed: u64 = (u64::from(sample_rate) << 44)
+            | (u64::from(channels_minus_1) << 41)
+            | (u64::from(bps_minus_1) << 36)
+            | total_samples;
+        out.extend_from_slice(&packed.to_be_bytes());
+        out.extend_from_slice(&[0; 16]); // MD5
+
+        for frame_idx in 0..num_frames {
+            let start = out.len();
+            // Sync (fixed blocksize), 192 samples / 8 kHz, 1ch / 16-bit, UTF-8 frame number.
+            out.extend_from_slice(&[0xff, 0xf8, 0x14, 0x08, frame_idx]);
+            let mut crc8 = Crc8Ccitt::new(0);
+            crc8.process_buf_bytes(&out[start..]);
+            out.push(crc8.crc());
+
+            // VERBATIM subframe (type 1 << 1 = 0x02) + 192 16-bit big-endian samples.
+            out.push(0x02);
+            for _ in 0..block_size {
+                out.extend_from_slice(&[0, frame_idx]);
+            }
+
+            let mut crc16 = Crc16Ansi::new(0);
+            crc16.process_buf_bytes(&out[start..]);
+            out.extend_from_slice(&crc16.crc().to_be_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn seek_to_zero_after_eof_reads_all_packets() {
+        let data = make_test_flac(8);
+        let mss = MediaSourceStream::new(Box::new(Cursor::new(data)), Default::default());
+        let mut reader = FlacReader::try_new(mss, Default::default()).unwrap();
+
+        let mut first_pass = Vec::new();
+        while let Some(pkt) = reader.next_packet().unwrap() {
+            first_pass.push(pkt.pts);
+        }
+        assert_eq!(first_pass.len(), 8);
+
+        let seeked = reader
+            .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(0), track_id: 0 })
+            .unwrap();
+        assert_eq!(seeked.actual_ts, Timestamp::new(0));
+
+        let mut second_pass = Vec::new();
+        while let Some(pkt) = reader.next_packet().unwrap() {
+            second_pass.push(pkt.pts);
+        }
+        assert_eq!(second_pass, first_pass);
+
+        let mid_ts = first_pass[4];
+        let seeked_mid = reader
+            .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: mid_ts, track_id: 0 })
+            .unwrap();
+        assert_eq!(seeked_mid.actual_ts, mid_ts);
+
+        let mut tail = Vec::new();
+        while let Some(pkt) = reader.next_packet().unwrap() {
+            tail.push(pkt.pts);
+        }
+        assert_eq!(tail, first_pass[4..]);
+    }
+}
