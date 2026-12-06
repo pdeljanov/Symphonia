@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use symphonia_core::collections::HashMap;
 
 use symphonia_core::errors::{Result, decode_error, unsupported_error};
-use symphonia_core::io::{BufReader, FiniteStream, MediaResult, ReadBytes};
+use symphonia_core::io::{BufReader, FiniteStream, IoResult, ReadBytes};
 use symphonia_core::meta::RawTag;
 use symphonia_core::meta::RawTagSubField;
 use symphonia_core::meta::{Chapter, RawValue, StandardTag, Tag, Visual};
@@ -238,7 +238,7 @@ fn read_play_counter(reader: &mut BufReader<'_>) -> Result<Option<u64>> {
 /// Read a null-terminated string of the specified encoding from the stream. If the stream ends
 /// before the null-terminator is reached, all the bytes up-to that point are interpreted as the
 /// string.
-fn read_string(reader: &mut BufReader<'_>, encoding: Encoding) -> MediaResult<String> {
+fn read_string(reader: &mut BufReader<'_>, encoding: Encoding) -> IoResult<String> {
     let max_len = reader.bytes_available() as usize;
 
     let buf = match encoding {
@@ -269,7 +269,7 @@ fn read_string(reader: &mut BufReader<'_>, encoding: Encoding) -> MediaResult<St
 fn read_string_ignore_empty(
     reader: &mut BufReader<'_>,
     encoding: Encoding,
-) -> MediaResult<Option<String>> {
+) -> IoResult<Option<String>> {
     Ok(Some(read_string(reader, encoding)?).filter(|text| !text.is_empty()))
 }
 

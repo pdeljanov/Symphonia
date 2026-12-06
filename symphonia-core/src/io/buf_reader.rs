@@ -9,11 +9,11 @@ use alloc::boxed::Box;
 
 use core::cmp;
 
-use super::{FiniteStream, MediaError, MediaResult, ReadBytes};
+use super::{FiniteStream, IoResult, ReadBytes, eof_error_with_message};
 
 #[inline(always)]
-fn underrun_error<T>() -> MediaResult<T> {
-    Err(MediaError::eof_message("buffer underrun"))
+fn underrun_error<T>() -> IoResult<T> {
+    Err(eof_error_with_message("buffer underrun"))
 }
 
 /// A `BufReader` reads bytes from a byte buffer.
@@ -34,7 +34,7 @@ impl<'a> BufReader<'a> {
     /// if the underlying buffer is exhausted before matching the pattern, remainder of the buffer
     /// is returned.
     #[inline(always)]
-    pub fn scan_bytes_ref(&mut self, pattern: &[u8], scan_len: usize) -> MediaResult<&'a [u8]> {
+    pub fn scan_bytes_ref(&mut self, pattern: &[u8], scan_len: usize) -> IoResult<&'a [u8]> {
         self.scan_bytes_aligned_ref(pattern, 1, scan_len)
     }
 
@@ -45,7 +45,7 @@ impl<'a> BufReader<'a> {
         pattern: &[u8],
         align: usize,
         scan_len: usize,
-    ) -> MediaResult<&'a [u8]> {
+    ) -> IoResult<&'a [u8]> {
         // The pattern must be atleast one byte.
         debug_assert!(!pattern.is_empty());
 
@@ -80,7 +80,7 @@ impl<'a> BufReader<'a> {
     }
 
     /// Returns a reference to the next `len` bytes in the buffer and advances the stream.
-    pub fn read_buf_bytes_ref(&mut self, len: usize) -> MediaResult<&'a [u8]> {
+    pub fn read_buf_bytes_ref(&mut self, len: usize) -> IoResult<&'a [u8]> {
         if self.pos + len > self.buf.len() {
             return underrun_error();
         }
@@ -98,7 +98,7 @@ impl<'a> BufReader<'a> {
 
 impl ReadBytes for BufReader<'_> {
     #[inline(always)]
-    fn read_byte(&mut self) -> MediaResult<u8> {
+    fn read_byte(&mut self) -> IoResult<u8> {
         if self.buf.len() - self.pos < 1 {
             return underrun_error();
         }
@@ -108,7 +108,7 @@ impl ReadBytes for BufReader<'_> {
     }
 
     #[inline(always)]
-    fn read_double_bytes(&mut self) -> MediaResult<[u8; 2]> {
+    fn read_double_bytes(&mut self) -> IoResult<[u8; 2]> {
         if self.buf.len() - self.pos < 2 {
             return underrun_error();
         }
@@ -121,7 +121,7 @@ impl ReadBytes for BufReader<'_> {
     }
 
     #[inline(always)]
-    fn read_triple_bytes(&mut self) -> MediaResult<[u8; 3]> {
+    fn read_triple_bytes(&mut self) -> IoResult<[u8; 3]> {
         if self.buf.len() - self.pos < 3 {
             return underrun_error();
         }
@@ -134,7 +134,7 @@ impl ReadBytes for BufReader<'_> {
     }
 
     #[inline(always)]
-    fn read_quad_bytes(&mut self) -> MediaResult<[u8; 4]> {
+    fn read_quad_bytes(&mut self) -> IoResult<[u8; 4]> {
         if self.buf.len() - self.pos < 4 {
             return underrun_error();
         }
@@ -146,7 +146,7 @@ impl ReadBytes for BufReader<'_> {
         Ok(bytes)
     }
 
-    fn read_buf(&mut self, buf: &mut [u8]) -> MediaResult<usize> {
+    fn read_buf(&mut self, buf: &mut [u8]) -> IoResult<usize> {
         let len = cmp::min(self.buf.len() - self.pos, buf.len());
         buf[..len].copy_from_slice(&self.buf[self.pos..self.pos + len]);
         self.pos += len;
@@ -154,7 +154,7 @@ impl ReadBytes for BufReader<'_> {
         Ok(len)
     }
 
-    fn read_buf_exact(&mut self, buf: &mut [u8]) -> MediaResult<()> {
+    fn read_buf_exact(&mut self, buf: &mut [u8]) -> IoResult<()> {
         let len = buf.len();
 
         if self.buf.len() - self.pos < len {
@@ -167,7 +167,7 @@ impl ReadBytes for BufReader<'_> {
         Ok(())
     }
 
-    fn read_boxed_slice(&mut self, len: usize) -> MediaResult<Box<[u8]>> {
+    fn read_boxed_slice(&mut self, len: usize) -> IoResult<Box<[u8]>> {
         let len = cmp::min(self.buf.len() - self.pos, len);
 
         // The boxed slice will always have a length <= the length of the inner buffer. Therefore,
@@ -180,7 +180,7 @@ impl ReadBytes for BufReader<'_> {
         Ok(buf.into_boxed_slice())
     }
 
-    fn read_boxed_slice_exact(&mut self, len: usize) -> MediaResult<Box<[u8]>> {
+    fn read_boxed_slice_exact(&mut self, len: usize) -> IoResult<Box<[u8]>> {
         if self.buf.len() - self.pos < len {
             return underrun_error();
         }
@@ -200,14 +200,14 @@ impl ReadBytes for BufReader<'_> {
         pattern: &[u8],
         align: usize,
         buf: &'b mut [u8],
-    ) -> MediaResult<&'b mut [u8]> {
+    ) -> IoResult<&'b mut [u8]> {
         let scanned = self.scan_bytes_aligned_ref(pattern, align, buf.len())?;
         buf[..scanned.len()].copy_from_slice(scanned);
 
         Ok(&mut buf[..scanned.len()])
     }
 
-    fn ignore_bytes(&mut self, count: u64) -> MediaResult<()> {
+    fn ignore_bytes(&mut self, count: u64) -> IoResult<()> {
         if self.buf.len() - self.pos < count as usize {
             return underrun_error();
         }

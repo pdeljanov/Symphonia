@@ -9,16 +9,11 @@ use core::fmt;
 
 use alloc::boxed::Box;
 
-#[cfg(feature = "std")]
-use std::io;
-
 use symphonia_core::audio::{AudioBuffer, AudioMut};
 use symphonia_core::errors::{Error, Result, decode_error};
-#[cfg(not(feature = "std"))]
-use symphonia_core::io::MediaError;
-#[cfg(not(feature = "std"))]
-use symphonia_core::io::MediaErrorKind;
-use symphonia_core::io::{BitReaderLtr, BufReader, ReadBitsLtr, ReadBytes};
+use symphonia_core::io::{
+    BitReaderLtr, BufReader, IoError, ReadBitsLtr, ReadBytes, is_other_error,
+};
 
 mod bitstream;
 mod codebooks;
@@ -35,16 +30,8 @@ use log::warn;
 
 /// Returns `true` if the IO error is of the unrecoverable "other" kind. Huffman decoding errors are
 /// reported as such by the bit reader, as opposed to eof/overshoot errors that are recoverable.
-#[cfg(feature = "std")]
-fn is_other_io_error(err: &io::Error) -> bool {
-    err.kind() == io::ErrorKind::Other
-}
-
-/// Returns `true` if the IO error is of the unrecoverable "other" kind. Huffman decoding errors are
-/// reported as such by the bit reader, as opposed to eof/overshoot errors that are recoverable.
-#[cfg(not(feature = "std"))]
-fn is_other_io_error(err: &MediaError) -> bool {
-    matches!(err.kind(), MediaErrorKind::Message(_) | MediaErrorKind::EndOfBitstream)
+fn is_other_io_error(err: &IoError) -> bool {
+    is_other_error(err)
 }
 
 /// `BitResevoir` implements the bit resevoir mechanism for main_data. Since frames have a

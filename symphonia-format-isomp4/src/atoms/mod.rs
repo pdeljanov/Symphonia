@@ -475,15 +475,8 @@ pub enum AtomError {
     Other(symphonia_core::errors::Error),
 }
 
-#[cfg(feature = "std")]
-impl From<std::io::Error> for AtomError {
-    fn from(err: std::io::Error) -> AtomError {
-        AtomError::Other(symphonia_core::errors::Error::IoError(err))
-    }
-}
-
-impl From<symphonia_core::io::MediaError> for AtomError {
-    fn from(err: symphonia_core::io::MediaError) -> AtomError {
+impl From<symphonia_core::io::IoError> for AtomError {
+    fn from(err: symphonia_core::io::IoError) -> AtomError {
         AtomError::Other(symphonia_core::errors::Error::from(err))
     }
 }

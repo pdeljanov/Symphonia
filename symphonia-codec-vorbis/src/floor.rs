@@ -18,7 +18,7 @@ use symphonia_core::collections::HashSet;
 use num_traits::float::Float;
 
 use symphonia_core::errors::{Error, Result, decode_error};
-use symphonia_core::io::{BitReaderRtl, MediaErrorKind, ReadBitsRtl};
+use symphonia_core::io::{BitReaderRtl, ReadBitsRtl, is_end_of_bitstream};
 
 use super::codebook::VorbisCodebook;
 use super::common::*;
@@ -101,7 +101,7 @@ macro_rules! io_try_or_ret {
             // An end-of-bitstream error is a message-based error. This condition should not be
             // treated as an error, rather, it should return from the function immediately without
             // error.
-            Err(ref e) if e.kind() == MediaErrorKind::EndOfBitstream => return Ok(()),
+            Err(ref e) if is_end_of_bitstream(e) => return Ok(()),
             Err(e) => return Err(e.into()),
         }
     };
@@ -111,17 +111,9 @@ macro_rules! try_or_ret {
     ($expr:expr) => {
         match $expr {
             Ok(val) => val,
-            // An end-of-bitstream error is classified under ErrorKind::Other. This condition
-            // should not be treated as an error, rather, it should return from the function
-            // immediately without error.
-            #[cfg(feature = "std")]
-            Err(Error::IoError(ref e)) if e.kind() == std::io::ErrorKind::Other => return Ok(()),
-            // Under no_std the IO error wraps a MediaError whose end-of-bitstream kind encodes
-            // the same classification.
-            #[cfg(not(feature = "std"))]
-            Err(Error::IoError(ref e)) if e.kind() == MediaErrorKind::EndOfBitstream => {
-                return Ok(())
-            }
+            // An end-of-bitstream error should not be treated as an error, rather, it should
+            // return from the function immediately without error.
+            Err(Error::IoError(ref e)) if is_end_of_bitstream(e) => return Ok(()),
             Err(e) => return Err(e),
         }
     };

@@ -12,7 +12,7 @@ use alloc::{boxed::Box, string::String, vec::Vec};
 #[cfg(not(feature = "std"))]
 use symphonia_core::io::SeekFrom;
 
-use symphonia_core::io::{MediaError, MediaSource, ReadBytes, SeekBuffered};
+use symphonia_core::io::{IoError, MediaSource, ReadBytes, SeekBuffered};
 use symphonia_core::util::bits::sign_extend_leq64_to_i64;
 
 /// `EbmlError` provides an enumeration of all possible EBML iterator errors.
@@ -20,11 +20,7 @@ use symphonia_core::util::bits::sign_extend_leq64_to_i64;
 #[derive(Debug)]
 pub enum EbmlError {
     /// An IO error occured while reading, writing, or seeking the EBML document.
-    #[cfg(feature = "std")]
-    IoError(std::io::Error),
-    /// An IO error occured while reading, writing, or seeking the EBML document.
-    #[cfg(not(feature = "std"))]
-    IoError(MediaError),
+    IoError(IoError),
     /// The encoding of an EBML element ID was invalid.
     InvalidEbmlElementIdLength,
     /// The encoding of an EBML element data size was invalid.
@@ -61,23 +57,8 @@ pub enum EbmlError {
     ElementError(&'static str),
 }
 
-#[cfg(feature = "std")]
-impl From<std::io::Error> for EbmlError {
-    fn from(err: std::io::Error) -> EbmlError {
-        EbmlError::IoError(err)
-    }
-}
-
-#[cfg(feature = "std")]
-impl From<MediaError> for EbmlError {
-    fn from(err: MediaError) -> EbmlError {
-        EbmlError::IoError(err.into())
-    }
-}
-
-#[cfg(not(feature = "std"))]
-impl From<MediaError> for EbmlError {
-    fn from(err: MediaError) -> EbmlError {
+impl From<IoError> for EbmlError {
+    fn from(err: IoError) -> EbmlError {
         EbmlError::IoError(err)
     }
 }

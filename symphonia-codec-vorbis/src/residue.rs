@@ -10,9 +10,7 @@ use core::cmp::min;
 use core::convert::TryInto;
 
 use symphonia_core::errors::{Error, Result, decode_error};
-#[cfg(not(feature = "std"))]
-use symphonia_core::io::MediaErrorKind;
-use symphonia_core::io::{BitReaderRtl, ReadBitsRtl};
+use symphonia_core::io::{BitReaderRtl, ReadBitsRtl, is_end_of_bitstream};
 
 use super::DspChannel;
 use super::codebook::VorbisCodebook;
@@ -159,14 +157,8 @@ impl Residue {
         // Read the residue, and ignore end-of-bitstream errors which are legal.
         match result {
             Ok(_) => (),
-            // An end-of-bitstream error is classified under ErrorKind::Other. This condition
-            // should not be treated as an error.
-            #[cfg(feature = "std")]
-            Err(Error::IoError(ref e)) if e.kind() == std::io::ErrorKind::Other => (),
-            // Under no_std the IO error wraps a MediaError whose end-of-bitstream kind encodes
-            // the same classification.
-            #[cfg(not(feature = "std"))]
-            Err(Error::IoError(ref e)) if e.kind() == MediaErrorKind::EndOfBitstream => (),
+            // An end-of-bitstream error should not be treated as an error.
+            Err(Error::IoError(ref e)) if is_end_of_bitstream(e) => (),
             Err(e) => return Err(e),
         };
 

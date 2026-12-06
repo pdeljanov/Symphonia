@@ -12,6 +12,7 @@ use std::path::Path;
 use lazy_static::lazy_static;
 use symphonia::core::codecs::{CodecInfo, CodecParameters, CodecProfile};
 use symphonia::core::formats::{Attachment, FormatReader, MediaInfo, Track, TrackFlags};
+use symphonia::core::io::IoResult;
 use symphonia::core::meta::{
     Chapter, ChapterGroup, ChapterGroupItem, ColorMode, ColorModel, ContentAdvisory, MetadataInfo,
     MetadataRevision, StandardTag, Tag, Visual,
@@ -568,7 +569,7 @@ pub fn print_progress(
     cur_ts: Timestamp,
     dur: Option<Duration>,
     tb: Option<TimeBase>,
-) -> std::io::Result<()> {
+) -> IoResult<()> {
     // Get a string slice containing a progress bar.
     fn progress_bar(ts: Timestamp, dur: Duration) -> &'static str {
         const NUM_STEPS: usize = 60;
@@ -710,7 +711,7 @@ fn fmt_time(time: Time) -> String {
     format!("{sign}{hours}:{mins:0>2}:{secs:0>6.3}")
 }
 
-fn write_time<W: Write>(out: &mut W, time: Time) -> std::io::Result<()> {
+fn write_time<W: Write>(out: &mut W, time: Time) -> IoResult<()> {
     let (total_secs, nanos) = time.parts();
 
     let total_secs_abs = total_secs.unsigned_abs();

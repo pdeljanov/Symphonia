@@ -11,9 +11,7 @@ use core::error;
 use core::fmt;
 use core::result;
 
-use crate::io::MediaError;
-#[cfg(feature = "std")]
-use std::io;
+use crate::io::IoError;
 
 /// `SeekErrorKind` is a list of generic reasons why a seek may fail.
 #[non_exhaustive]
@@ -45,14 +43,7 @@ impl SeekErrorKind {
 #[derive(Debug)]
 pub enum Error {
     /// An IO error occured while reading, writing, or seeking the stream.
-    ///
-    /// The payload is a `std::io::Error` under the `std` feature, or a [`MediaError`] on `no_std`
-    /// targets.
-    #[cfg(feature = "std")]
-    IoError(std::io::Error),
-    /// An IO error occured while reading, writing, or seeking the stream.
-    #[cfg(not(feature = "std"))]
-    IoError(MediaError),
+    IoError(IoError),
     /// The stream contained malformed data and could not be decoded or demuxed.
     DecodeError(&'static str),
     /// The stream could not be seeked.
@@ -102,17 +93,10 @@ impl core::error::Error for Error {
     }
 }
 
-#[cfg(feature = "std")]
-impl From<io::Error> for Error {
-    fn from(err: io::Error) -> Error {
+impl From<IoError> for Error {
+    /// Converts an [`IoError`] from the `io` module into an [`Error`].
+    fn from(err: IoError) -> Error {
         Error::IoError(err)
-    }
-}
-
-impl From<MediaError> for Error {
-    /// Converts a [`MediaError`] from the `io` module into an [`Error`].
-    fn from(err: MediaError) -> Error {
-        Error::IoError(err.into())
     }
 }
 

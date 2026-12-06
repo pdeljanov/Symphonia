@@ -29,14 +29,8 @@ use std::io::{Seek, SeekFrom};
 use log::{debug, info};
 
 /// Returns true if the provided error is an unexpected end-of-stream from the underlying source.
-#[cfg(feature = "std")]
 fn is_unexpected_eof(err: &Error) -> bool {
-    matches!(err, Error::IoError(e) if e.kind() == std::io::ErrorKind::UnexpectedEof)
-}
-
-#[cfg(not(feature = "std"))]
-fn is_unexpected_eof(err: &Error) -> bool {
-    matches!(err, Error::IoError(e) if e.kind() == MediaErrorKind::Eof)
+    matches!(err, Error::IoError(e) if is_eof(e))
 }
 
 #[cfg(not(feature = "std"))]

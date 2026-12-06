@@ -6,7 +6,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use symphonia_core::errors::Result;
-use symphonia_core::io::{FiniteStream, MediaResult, ReadBytes};
+use symphonia_core::io::{FiniteStream, IoResult, ReadBytes};
 
 pub fn read_syncsafe_leq32<B: ReadBytes>(reader: &mut B, bit_width: u8) -> Result<u32> {
     debug_assert!(bit_width <= 32);
@@ -84,7 +84,7 @@ impl<B: ReadBytes + FiniteStream> FiniteStream for UnsyncStream<B> {
 }
 
 impl<B: ReadBytes + FiniteStream> ReadBytes for UnsyncStream<B> {
-    fn read_byte(&mut self) -> MediaResult<u8> {
+    fn read_byte(&mut self) -> IoResult<u8> {
         let last = self.byte;
 
         self.byte = self.inner.read_byte()?;
@@ -98,24 +98,24 @@ impl<B: ReadBytes + FiniteStream> ReadBytes for UnsyncStream<B> {
         Ok(self.byte)
     }
 
-    fn read_double_bytes(&mut self) -> MediaResult<[u8; 2]> {
+    fn read_double_bytes(&mut self) -> IoResult<[u8; 2]> {
         Ok([self.read_byte()?, self.read_byte()?])
     }
 
-    fn read_triple_bytes(&mut self) -> MediaResult<[u8; 3]> {
+    fn read_triple_bytes(&mut self) -> IoResult<[u8; 3]> {
         Ok([self.read_byte()?, self.read_byte()?, self.read_byte()?])
     }
 
-    fn read_quad_bytes(&mut self) -> MediaResult<[u8; 4]> {
+    fn read_quad_bytes(&mut self) -> IoResult<[u8; 4]> {
         Ok([self.read_byte()?, self.read_byte()?, self.read_byte()?, self.read_byte()?])
     }
 
-    fn read_buf(&mut self, _: &mut [u8]) -> MediaResult<usize> {
+    fn read_buf(&mut self, _: &mut [u8]) -> IoResult<usize> {
         // Not required.
         unimplemented!();
     }
 
-    fn read_buf_exact(&mut self, buf: &mut [u8]) -> MediaResult<()> {
+    fn read_buf_exact(&mut self, buf: &mut [u8]) -> IoResult<()> {
         let len = buf.len();
 
         if len > 0 {
@@ -164,12 +164,12 @@ impl<B: ReadBytes + FiniteStream> ReadBytes for UnsyncStream<B> {
         _: &[u8],
         _: usize,
         _: &'a mut [u8],
-    ) -> MediaResult<&'a mut [u8]> {
+    ) -> IoResult<&'a mut [u8]> {
         // Not required.
         unimplemented!();
     }
 
-    fn ignore_bytes(&mut self, count: u64) -> MediaResult<()> {
+    fn ignore_bytes(&mut self, count: u64) -> IoResult<()> {
         for _ in 0..count {
             self.inner.read_byte()?;
         }

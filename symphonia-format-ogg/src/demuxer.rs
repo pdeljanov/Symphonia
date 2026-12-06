@@ -33,14 +33,8 @@ const OGG_FORMAT_INFO: FormatInfo =
     FormatInfo { format: FORMAT_ID_OGG, short_name: "ogg", long_name: "Ogg" };
 
 /// Returns true if the provided error is an unexpected end-of-stream from the underlying source.
-#[cfg(feature = "std")]
 fn is_unexpected_eof(err: &Error) -> bool {
-    matches!(err, Error::IoError(e) if e.kind() == std::io::ErrorKind::UnexpectedEof)
-}
-
-#[cfg(not(feature = "std"))]
-fn is_unexpected_eof(err: &Error) -> bool {
-    matches!(err, Error::IoError(e) if e.kind() == MediaErrorKind::Eof)
+    matches!(err, Error::IoError(e) if is_eof(e))
 }
 
 /// OGG demultiplexer.

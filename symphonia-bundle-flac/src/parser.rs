@@ -10,7 +10,7 @@ use alloc::{boxed::Box, vec::Vec};
 use symphonia_common::xiph::audio::flac::StreamInfo;
 use symphonia_core::checksum::Crc16Ansi;
 use symphonia_core::errors::{Error, Result};
-use symphonia_core::io::{BufReader, Monitor, ReadBytes, SeekBuffered};
+use symphonia_core::io::{BufReader, Monitor, ReadBytes, SeekBuffered, is_eof};
 use symphonia_core::packet::Packet;
 use symphonia_core::units::{Duration, Timestamp};
 use symphonia_core::util::bits;
@@ -20,18 +20,9 @@ use log::warn;
 use crate::frame::*;
 
 /// Returns true if the provided error is an unexpected end-of-stream from the underlying source.
-#[cfg(feature = "std")]
 fn is_unexpected_eof(err: &Error) -> bool {
-    matches!(err, Error::IoError(e) if e.kind() == std::io::ErrorKind::UnexpectedEof)
+    matches!(err, Error::IoError(e) if is_eof(e))
 }
-
-#[cfg(not(feature = "std"))]
-fn is_unexpected_eof(err: &Error) -> bool {
-    matches!(err, Error::IoError(e) if e.kind() == MediaErrorKind::Eof)
-}
-
-#[cfg(not(feature = "std"))]
-use symphonia_core::io::MediaErrorKind;
 
 struct MovingAverage<const N: usize> {
     samples: [usize; N],

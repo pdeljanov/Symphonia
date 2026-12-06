@@ -146,7 +146,7 @@ pub trait MediaSource: Send + Sync {
     fn byte_len(&self) -> Option<u64>;
 
     /// Reads bytes from the source into `buf`, returning the number of bytes read.
-    fn read(&mut self, buf: &mut [u8]) -> MediaResult<usize>;
+    fn read(&mut self, buf: &mut [u8]) -> IoResult<usize>;
 
     /// Returns `true` if the source implements vectored reads.
     fn is_read_vectored(&self) -> bool {
@@ -157,7 +157,7 @@ pub trait MediaSource: Send + Sync {
     /// read.
     ///
     /// The default implementation reads into each buffer sequentially.
-    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> MediaResult<usize> {
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> IoResult<usize> {
         let mut total_read = 0;
         for buf in bufs {
             let read = self.read(buf.as_mut_slice())?;
@@ -170,7 +170,7 @@ pub trait MediaSource: Send + Sync {
     }
 
     /// Seeks the source to the specified position, returning the new position.
-    fn seek(&mut self, pos: SeekFrom) -> MediaResult<u64>;
+    fn seek(&mut self, pos: SeekFrom) -> IoResult<u64>;
 }
 
 #[cfg(feature = "std")]
@@ -264,15 +264,15 @@ impl<R: std::io::Read + Send + Sync> MediaSource for ReadOnlySource<R> {
 
 #[cfg(feature = "std")]
 impl<R: std::io::Read> std::io::Read for ReadOnlySource<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+    fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
         std::io::Read::read(&mut self.inner, buf)
     }
 }
 
 #[cfg(feature = "std")]
 impl<R: std::io::Read> std::io::Seek for ReadOnlySource<R> {
-    fn seek(&mut self, _: std::io::SeekFrom) -> std::io::Result<u64> {
-        Err(std::io::Error::other("source does not support seeking"))
+    fn seek(&mut self, _: std::io::SeekFrom) -> IoResult<u64> {
+        Err(message_error("source does not support seeking"))
     }
 }
 
@@ -319,21 +319,21 @@ impl<I: embedded_io::Read + embedded_io::Seek + Send + Sync> MediaSource for Emb
         None
     }
 
-    fn read(&mut self, buf: &mut [u8]) -> MediaResult<usize> {
+    fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
         embedded_io::Read::read(&mut self.inner, buf).map_err(map_embedded_io_error)
     }
 
-    fn seek(&mut self, pos: SeekFrom) -> MediaResult<u64> {
+    fn seek(&mut self, pos: SeekFrom) -> IoResult<u64> {
         embedded_io::Seek::seek(&mut self.inner, pos.into()).map_err(map_embedded_io_error)
     }
 }
 
-/// Maps an `embedded_io` error to a [`MediaError`].
+/// Maps an `embedded_io` error to an [`IoError`].
 #[cfg(not(feature = "std"))]
-fn map_embedded_io_error<E: embedded_io::Error>(err: E) -> MediaError {
+fn map_embedded_io_error<E: embedded_io::Error>(err: E) -> IoError {
     match err.kind() {
-        embedded_io::ErrorKind::Interrupted => MediaError::interrupted(),
-        _ => MediaError::message("embedded I/O error"),
+        embedded_io::ErrorKind::Interrupted => interrupted_error(),
+        _ => message_error("embedded I/O error"),
     }
 }
 
@@ -341,67 +341,67 @@ fn map_embedded_io_error<E: embedded_io::Error>(err: E) -> MediaError {
 /// unsigned integers or floating-point values of standard widths.
 pub trait ReadBytes {
     /// Reads a single byte from the stream and returns it or an error.
-    fn read_byte(&mut self) -> MediaResult<u8>;
+    fn read_byte(&mut self) -> IoResult<u8>;
 
     /// Reads two bytes from the stream and returns them in read-order or an error.
-    fn read_double_bytes(&mut self) -> MediaResult<[u8; 2]>;
+    fn read_double_bytes(&mut self) -> IoResult<[u8; 2]>;
 
     /// Reads three bytes from the stream and returns them in read-order or an error.
-    fn read_triple_bytes(&mut self) -> MediaResult<[u8; 3]>;
+    fn read_triple_bytes(&mut self) -> IoResult<[u8; 3]>;
 
     /// Reads four bytes from the stream and returns them in read-order or an error.
-    fn read_quad_bytes(&mut self) -> MediaResult<[u8; 4]>;
+    fn read_quad_bytes(&mut self) -> IoResult<[u8; 4]>;
 
     /// Reads up-to the number of bytes required to fill buf or returns an error.
-    fn read_buf(&mut self, buf: &mut [u8]) -> MediaResult<usize>;
+    fn read_buf(&mut self, buf: &mut [u8]) -> IoResult<usize>;
 
     /// Reads exactly the number of bytes required to fill be provided buffer or returns an error.
-    fn read_buf_exact(&mut self, buf: &mut [u8]) -> MediaResult<()>;
+    fn read_buf_exact(&mut self, buf: &mut [u8]) -> IoResult<()>;
 
     /// Reads a single unsigned byte from the stream and returns it or an error.
     #[inline(always)]
-    fn read_u8(&mut self) -> MediaResult<u8> {
+    fn read_u8(&mut self) -> IoResult<u8> {
         self.read_byte()
     }
 
     /// Reads a single signed byte from the stream and returns it or an error.
     #[inline(always)]
-    fn read_i8(&mut self) -> MediaResult<i8> {
+    fn read_i8(&mut self) -> IoResult<i8> {
         Ok(self.read_byte()? as i8)
     }
 
     /// Reads two bytes from the stream and interprets them as an unsigned 16-bit little-endian
     /// integer or returns an error.
     #[inline(always)]
-    fn read_u16(&mut self) -> MediaResult<u16> {
+    fn read_u16(&mut self) -> IoResult<u16> {
         Ok(u16::from_le_bytes(self.read_double_bytes()?))
     }
 
     /// Reads two bytes from the stream and interprets them as an signed 16-bit little-endian
     /// integer or returns an error.
     #[inline(always)]
-    fn read_i16(&mut self) -> MediaResult<i16> {
+    fn read_i16(&mut self) -> IoResult<i16> {
         Ok(i16::from_le_bytes(self.read_double_bytes()?))
     }
 
     /// Reads two bytes from the stream and interprets them as an unsigned 16-bit big-endian
     /// integer or returns an error.
     #[inline(always)]
-    fn read_be_u16(&mut self) -> MediaResult<u16> {
+    fn read_be_u16(&mut self) -> IoResult<u16> {
         Ok(u16::from_be_bytes(self.read_double_bytes()?))
     }
 
     /// Reads two bytes from the stream and interprets them as an signed 16-bit big-endian
     /// integer or returns an error.
     #[inline(always)]
-    fn read_be_i16(&mut self) -> MediaResult<i16> {
+    fn read_be_i16(&mut self) -> IoResult<i16> {
         Ok(i16::from_be_bytes(self.read_double_bytes()?))
     }
 
     /// Reads three bytes from the stream and interprets them as an unsigned 24-bit little-endian
     /// integer or returns an error.
     #[inline(always)]
-    fn read_u24(&mut self) -> MediaResult<u32> {
+    fn read_u24(&mut self) -> IoResult<u32> {
         let mut buf = [0u8; mem::size_of::<u32>()];
         buf[0..3].clone_from_slice(&self.read_triple_bytes()?);
         Ok(u32::from_le_bytes(buf))
@@ -410,14 +410,14 @@ pub trait ReadBytes {
     /// Reads three bytes from the stream and interprets them as an signed 24-bit little-endian
     /// integer or returns an error.
     #[inline(always)]
-    fn read_i24(&mut self) -> MediaResult<i32> {
+    fn read_i24(&mut self) -> IoResult<i32> {
         Ok(((self.read_u24()? << 8) as i32) >> 8)
     }
 
     /// Reads three bytes from the stream and interprets them as an unsigned 24-bit big-endian
     /// integer or returns an error.
     #[inline(always)]
-    fn read_be_u24(&mut self) -> MediaResult<u32> {
+    fn read_be_u24(&mut self) -> IoResult<u32> {
         let mut buf = [0u8; mem::size_of::<u32>()];
         buf[0..3].clone_from_slice(&self.read_triple_bytes()?);
         Ok(u32::from_be_bytes(buf) >> 8)
@@ -426,42 +426,42 @@ pub trait ReadBytes {
     /// Reads three bytes from the stream and interprets them as an signed 24-bit big-endian
     /// integer or returns an error.
     #[inline(always)]
-    fn read_be_i24(&mut self) -> MediaResult<i32> {
+    fn read_be_i24(&mut self) -> IoResult<i32> {
         Ok(((self.read_be_u24()? << 8) as i32) >> 8)
     }
 
     /// Reads four bytes from the stream and interprets them as an unsigned 32-bit little-endian
     /// integer or returns an error.
     #[inline(always)]
-    fn read_u32(&mut self) -> MediaResult<u32> {
+    fn read_u32(&mut self) -> IoResult<u32> {
         Ok(u32::from_le_bytes(self.read_quad_bytes()?))
     }
 
     /// Reads four bytes from the stream and interprets them as an signed 32-bit little-endian
     /// integer or returns an error.
     #[inline(always)]
-    fn read_i32(&mut self) -> MediaResult<i32> {
+    fn read_i32(&mut self) -> IoResult<i32> {
         Ok(i32::from_le_bytes(self.read_quad_bytes()?))
     }
 
     /// Reads four bytes from the stream and interprets them as an unsigned 32-bit big-endian
     /// integer or returns an error.
     #[inline(always)]
-    fn read_be_u32(&mut self) -> MediaResult<u32> {
+    fn read_be_u32(&mut self) -> IoResult<u32> {
         Ok(u32::from_be_bytes(self.read_quad_bytes()?))
     }
 
     /// Reads four bytes from the stream and interprets them as a signed 32-bit big-endian
     /// integer or returns an error.
     #[inline(always)]
-    fn read_be_i32(&mut self) -> MediaResult<i32> {
+    fn read_be_i32(&mut self) -> IoResult<i32> {
         Ok(i32::from_be_bytes(self.read_quad_bytes()?))
     }
 
     /// Reads eight bytes from the stream and interprets them as an unsigned 64-bit little-endian
     /// integer or returns an error.
     #[inline(always)]
-    fn read_u64(&mut self) -> MediaResult<u64> {
+    fn read_u64(&mut self) -> IoResult<u64> {
         let mut buf = [0u8; mem::size_of::<u64>()];
         self.read_buf_exact(&mut buf)?;
         Ok(u64::from_le_bytes(buf))
@@ -470,7 +470,7 @@ pub trait ReadBytes {
     /// Reads eight bytes from the stream and interprets them as an signed 64-bit little-endian
     /// integer or returns an error.
     #[inline(always)]
-    fn read_i64(&mut self) -> MediaResult<i64> {
+    fn read_i64(&mut self) -> IoResult<i64> {
         let mut buf = [0u8; mem::size_of::<i64>()];
         self.read_buf_exact(&mut buf)?;
         Ok(i64::from_le_bytes(buf))
@@ -479,7 +479,7 @@ pub trait ReadBytes {
     /// Reads eight bytes from the stream and interprets them as an unsigned 64-bit big-endian
     /// integer or returns an error.
     #[inline(always)]
-    fn read_be_u64(&mut self) -> MediaResult<u64> {
+    fn read_be_u64(&mut self) -> IoResult<u64> {
         let mut buf = [0u8; mem::size_of::<u64>()];
         self.read_buf_exact(&mut buf)?;
         Ok(u64::from_be_bytes(buf))
@@ -488,7 +488,7 @@ pub trait ReadBytes {
     /// Reads eight bytes from the stream and interprets them as an signed 64-bit big-endian
     /// integer or returns an error.
     #[inline(always)]
-    fn read_be_i64(&mut self) -> MediaResult<i64> {
+    fn read_be_i64(&mut self) -> IoResult<i64> {
         let mut buf = [0u8; mem::size_of::<i64>()];
         self.read_buf_exact(&mut buf)?;
         Ok(i64::from_be_bytes(buf))
@@ -497,21 +497,21 @@ pub trait ReadBytes {
     /// Reads four bytes from the stream and interprets them as a 32-bit little-endian IEEE-754
     /// floating-point value.
     #[inline(always)]
-    fn read_f32(&mut self) -> MediaResult<f32> {
+    fn read_f32(&mut self) -> IoResult<f32> {
         Ok(f32::from_le_bytes(self.read_quad_bytes()?))
     }
 
     /// Reads four bytes from the stream and interprets them as a 32-bit big-endian IEEE-754
     /// floating-point value.
     #[inline(always)]
-    fn read_be_f32(&mut self) -> MediaResult<f32> {
+    fn read_be_f32(&mut self) -> IoResult<f32> {
         Ok(f32::from_be_bytes(self.read_quad_bytes()?))
     }
 
     /// Reads four bytes from the stream and interprets them as a 64-bit little-endian IEEE-754
     /// floating-point value.
     #[inline(always)]
-    fn read_f64(&mut self) -> MediaResult<f64> {
+    fn read_f64(&mut self) -> IoResult<f64> {
         let mut buf = [0u8; mem::size_of::<u64>()];
         self.read_buf_exact(&mut buf)?;
         Ok(f64::from_le_bytes(buf))
@@ -520,7 +520,7 @@ pub trait ReadBytes {
     /// Reads four bytes from the stream and interprets them as a 64-bit big-endian IEEE-754
     /// floating-point value.
     #[inline(always)]
-    fn read_be_f64(&mut self) -> MediaResult<f64> {
+    fn read_be_f64(&mut self) -> IoResult<f64> {
         let mut buf = [0u8; mem::size_of::<u64>()];
         self.read_buf_exact(&mut buf)?;
         Ok(f64::from_be_bytes(buf))
@@ -539,7 +539,7 @@ pub trait ReadBytes {
     /// Implementers of this trait that are passive observers of an inner reader, or are able to
     /// bound the allocation to a reasonable size through other means, should consider providing
     /// their own implementation.
-    fn read_boxed_slice(&mut self, len: usize) -> MediaResult<Box<[u8]>> {
+    fn read_boxed_slice(&mut self, len: usize) -> IoResult<Box<[u8]>> {
         safe_read_into_boxed_slice(len, |buf| self.read_buf(buf))
     }
 
@@ -556,7 +556,7 @@ pub trait ReadBytes {
     /// Implementers of this trait that are passive observers of an inner reader, or are able to
     /// bound the allocation to a reasonable size through other means, should consider providing
     /// their own implementation.
-    fn read_boxed_slice_exact(&mut self, len: usize) -> MediaResult<Box<[u8]>> {
+    fn read_boxed_slice_exact(&mut self, len: usize) -> IoResult<Box<[u8]>> {
         safe_read_into_boxed_slice(len, |buf| {
             self.read_buf_exact(buf)?;
             Ok(buf.len())
@@ -566,7 +566,7 @@ pub trait ReadBytes {
     /// Reads bytes from the stream into a supplied buffer until a byte pattern is matched. Returns
     /// a mutable slice to the valid region of the provided buffer.
     #[inline(always)]
-    fn scan_bytes<'a>(&mut self, pattern: &[u8], buf: &'a mut [u8]) -> MediaResult<&'a mut [u8]> {
+    fn scan_bytes<'a>(&mut self, pattern: &[u8], buf: &'a mut [u8]) -> IoResult<&'a mut [u8]> {
         self.scan_bytes_aligned(pattern, 1, buf)
     }
 
@@ -577,10 +577,10 @@ pub trait ReadBytes {
         pattern: &[u8],
         align: usize,
         buf: &'a mut [u8],
-    ) -> MediaResult<&'a mut [u8]>;
+    ) -> IoResult<&'a mut [u8]>;
 
     /// Ignores the specified number of bytes from the stream or returns an error.
-    fn ignore_bytes(&mut self, count: u64) -> MediaResult<()>;
+    fn ignore_bytes(&mut self, count: u64) -> IoResult<()>;
 
     /// Gets the position of the stream.
     fn pos(&self) -> u64;
@@ -588,32 +588,32 @@ pub trait ReadBytes {
 
 impl<R: ReadBytes> ReadBytes for &mut R {
     #[inline(always)]
-    fn read_byte(&mut self) -> MediaResult<u8> {
+    fn read_byte(&mut self) -> IoResult<u8> {
         (*self).read_byte()
     }
 
     #[inline(always)]
-    fn read_double_bytes(&mut self) -> MediaResult<[u8; 2]> {
+    fn read_double_bytes(&mut self) -> IoResult<[u8; 2]> {
         (*self).read_double_bytes()
     }
 
     #[inline(always)]
-    fn read_triple_bytes(&mut self) -> MediaResult<[u8; 3]> {
+    fn read_triple_bytes(&mut self) -> IoResult<[u8; 3]> {
         (*self).read_triple_bytes()
     }
 
     #[inline(always)]
-    fn read_quad_bytes(&mut self) -> MediaResult<[u8; 4]> {
+    fn read_quad_bytes(&mut self) -> IoResult<[u8; 4]> {
         (*self).read_quad_bytes()
     }
 
     #[inline(always)]
-    fn read_buf(&mut self, buf: &mut [u8]) -> MediaResult<usize> {
+    fn read_buf(&mut self, buf: &mut [u8]) -> IoResult<usize> {
         (*self).read_buf(buf)
     }
 
     #[inline(always)]
-    fn read_buf_exact(&mut self, buf: &mut [u8]) -> MediaResult<()> {
+    fn read_buf_exact(&mut self, buf: &mut [u8]) -> IoResult<()> {
         (*self).read_buf_exact(buf)
     }
 
@@ -623,12 +623,12 @@ impl<R: ReadBytes> ReadBytes for &mut R {
         pattern: &[u8],
         align: usize,
         buf: &'a mut [u8],
-    ) -> MediaResult<&'a mut [u8]> {
+    ) -> IoResult<&'a mut [u8]> {
         (*self).scan_bytes_aligned(pattern, align, buf)
     }
 
     #[inline(always)]
-    fn ignore_bytes(&mut self, count: u64) -> MediaResult<()> {
+    fn ignore_bytes(&mut self, count: u64) -> IoResult<()> {
         (*self).ignore_bytes(count)
     }
 
@@ -727,9 +727,9 @@ pub trait FiniteStream {
 ///
 /// This helper avoids pre-allocating the entire requested read length to avoid out-of-memory
 /// panics by reading progressively larger chunks.
-fn safe_read_into_boxed_slice<R>(len: usize, mut read: R) -> MediaResult<Box<[u8]>>
+fn safe_read_into_boxed_slice<R>(len: usize, mut read: R) -> IoResult<Box<[u8]>>
 where
-    R: FnMut(&mut [u8]) -> MediaResult<usize>,
+    R: FnMut(&mut [u8]) -> IoResult<usize>,
 {
     // The initial maximum amount of bytes to read.
     //
@@ -762,7 +762,7 @@ where
         // vast majority of cases). If the underlying buffer is the exact size of the read, then
         // the implicit shrink_to_fit operation in into_boxed_slice should be a no-op.
         buf.try_reserve_exact(will_read_len)
-            .map_err(|_| MediaError::message("failed to allocate read buffer"))?;
+            .map_err(|_| message_error("failed to allocate read buffer"))?;
 
         // Resize the buffer into the newly reserved space and initialize the new bytes to 0.
         buf.resize(have_len + will_read_len, 0);

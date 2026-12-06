@@ -34,14 +34,8 @@ use symphonia_core::io::SeekFrom;
 use log::{debug, info, warn};
 
 /// Returns `true` if the provided error indicates an unexpected end of the underlying media source.
-#[cfg(feature = "std")]
-fn is_unexpected_eof(err: &std::io::Error) -> bool {
-    err.kind() == std::io::ErrorKind::UnexpectedEof
-}
-
-#[cfg(not(feature = "std"))]
-fn is_unexpected_eof(err: &MediaError) -> bool {
-    err.kind() == MediaErrorKind::Eof
+fn is_unexpected_eof(err: &IoError) -> bool {
+    is_eof(err)
 }
 
 const MP1_FORMAT_INFO: FormatInfo =
