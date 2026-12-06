@@ -488,13 +488,24 @@ pub fn skip_codebook(bs: &mut BitReaderRtl<'_>) -> Result<()> {
 
             // Lookup type is either 1 or 2 as per outer match.
             let lookup_values = match lookup_type {
-                1 => lookup1_values(codebook_entries, codebook_dimensions),
-                2 => codebook_entries * u32::from(codebook_dimensions),
+                1 => lookup1_values(codebook_entries, codebook_dimensions)?,
+                2 => match codebook_entries.checked_mul(u32::from(codebook_dimensions)) {
+                    Some(values) => values,
+                    None => {
+                        return decode_error("ogg (vorbis): codebook lookup values overflow");
+                    }
+                },
                 _ => unreachable!(),
             };
 
-            // Multiplicands
-            bs.ignore_bits(lookup_values * value_bits)?;
+            // Multiplicands. Both factors come from the stream, so their product can
+            // overflow `u32` and must not panic.
+            let lookup_bits = match lookup_values.checked_mul(value_bits) {
+                Some(bits) => bits,
+                None => return decode_error("ogg (vorbis): codebook lookup size overflow"),
+            };
+
+            bs.ignore_bits(lookup_bits)?;
         }
         _ => return decode_error("ogg (vorbis): invalid codeword lookup type"),
     }
@@ -718,14 +729,54 @@ pub fn ilog(x: u32) -> u32 {
 }
 
 #[inline(always)]
-fn lookup1_values(entries: u32, dimensions: u16) -> u32 {
-    // (value ^ dimensions) <= entries
-    // [(value ^ dimensions) ^ (1 / dimensions)] = lower[entries ^ (1 / dimensions)]
-    // value = lower[entries ^ (1 / dimensions)]
-    let value = (entries as f32).powf(1.0f32 / f32::from(dimensions)).floor() as u32;
+fn lookup1_values(entries: u32, dimensions: u16) -> Result<u32> {
+    if dimensions == 0 {
+        return decode_error("ogg (vorbis): codebook has zero dimensions");
+    }
 
-    assert!(value.pow(u32::from(dimensions)) <= entries);
-    assert!((value + 1).pow(u32::from(dimensions)) > entries);
+    let dimensions = u32::from(dimensions);
 
-    value
+    // Find the greatest `value` for which `value ^ dimensions <= entries`, as defined in
+    // section 9.2.3 of the Vorbis I specification. Searching in `u64` with checked
+    // arithmetic avoids the overflow in `(value + 1) ^ dimensions` that a floating point
+    // estimate followed by `u32` exponentiation can trigger on hostile codebooks.
+    let mut lo = 0u64;
+    let mut hi = u64::from(entries) + 1;
+
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+
+        if mid.checked_pow(dimensions).is_some_and(|pow| pow <= u64::from(entries)) {
+            lo = mid;
+        }
+        else {
+            hi = mid;
+        }
+    }
+
+    // `lo` is bounded by `entries`, which is a `u32`.
+    Ok(lo as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lookup1_values;
+
+    #[test]
+    fn lookup1_values_does_not_overflow() {
+        // A codebook with 2^17 entries and 32 dimensions has a root of 1. The old
+        // implementation computed (value + 1) ^ dimensions, which overflows u32.
+        assert_eq!(lookup1_values(131_072, 32).unwrap(), 1);
+        assert_eq!(lookup1_values(0, 1).unwrap(), 0);
+        assert_eq!(lookup1_values(1, 1).unwrap(), 1);
+        assert_eq!(lookup1_values(361, 2).unwrap(), 19);
+        assert_eq!(lookup1_values(u32::MAX, 1).unwrap(), u32::MAX);
+        assert_eq!(lookup1_values(0x00ff_ffff, u16::MAX).unwrap(), 1);
+    }
+
+    #[test]
+    fn lookup1_values_rejects_zero_dimensions() {
+        assert!(lookup1_values(0, 0).is_err());
+        assert!(lookup1_values(1, 0).is_err());
+    }
 }
