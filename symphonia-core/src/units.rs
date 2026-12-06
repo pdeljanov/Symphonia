@@ -1121,7 +1121,6 @@ impl fmt::Display for TimeBase {
 
 #[cfg(test)]
 mod tests {
-
     use super::{Duration, Time, TimeBase, Timestamp};
 
     #[test]
