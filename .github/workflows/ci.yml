@@ -46,7 +46,7 @@ jobs:
         run: rustup install stable --profile minimal && rustup target add thumbv7m-none-eabi
 
       - name: Check no_std for symphonia
-        run: cargo check -p symphonia --target thumbv7m-none-eabi --no-default-features --features all,no_std
+        run: cargo check -p symphonia --target thumbv7m-none-eabi --no-default-features --features all
 
       - name: Check no_std for individual crates
         run: |
@@ -55,8 +55,11 @@ jobs:
           target=thumbv7m-none-eabi
 
           while read -r package features; do
-            cargo check -p "$package" --target "$target" --no-default-features \
-              --features "no_std${features:+,$features}"
+            args=()
+            if [ -n "$features" ]; then
+              args+=(--features "$features")
+            fi
+            cargo check -p "$package" --target "$target" --no-default-features "${args[@]}"
           done <<'EOF'
           symphonia-core
           symphonia-common

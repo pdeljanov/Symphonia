@@ -17,9 +17,6 @@
 #[macro_use]
 extern crate alloc;
 
-#[cfg(not(any(feature = "std", feature = "no_std")))]
-compile_error!("symphonia-core: enable either the `std` feature (default) or the `no_std` feature");
-
 /// Collection types used by the no_std build.
 #[cfg(not(feature = "std"))]
 #[doc(hidden)]

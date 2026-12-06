@@ -6,8 +6,3 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #![cfg_attr(not(feature = "std"), no_std)]
-
-#[cfg(not(any(feature = "std", feature = "no_std")))]
-compile_error!(
-    "symphonia-codec-wavpack: enable either the `std` feature (default) or the `no_std` feature"
-);
