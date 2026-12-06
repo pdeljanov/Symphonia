@@ -26,6 +26,13 @@ pub mod vlc {
         Err(io::Error::other(desc))
     }
 
+    /// The maximum number of entries in a single codebook lookup table.
+    ///
+    /// Every block in the table is `bits_per_block` bits wide, so a codebook whose codewords are
+    /// just over a power-of-two length can require a disproportionately large table. Reject
+    /// unreasonably large tables before allocating them.
+    const MAX_CODEBOOK_TABLE_ENTRIES: usize = 1 << 23;
+
     /// `BitOrder` describes the relationship between the order of bits in the provided codewords
     /// and the order in which bits are read.
     #[derive(Copy, Clone)]
@@ -174,6 +181,11 @@ pub mod vlc {
         /// Returns `true` if the `Codebook` is empty.
         pub fn is_empty(&self) -> bool {
             self.table.is_empty()
+        }
+
+        /// Returns the number of entries in the lookup table.
+        pub fn table_len(&self) -> usize {
+            self.table.len()
         }
     }
 
@@ -442,8 +454,21 @@ pub mod vlc {
                 }
             }
 
+            // Determine the size of the lookup table before allocating it. Every block currently
+            // consumes `bits_per_block` bits, so the table will hold exactly this many entries.
+            let table_len = blocks
+                .len()
+                .checked_mul(1usize << self.bits_per_block)
+                .ok_or_else(|| io::Error::other("core (io): codebook lookup table too large"))?;
+
+            if table_len > MAX_CODEBOOK_TABLE_ENTRIES {
+                return codebook_error("core (io): codebook lookup table too large");
+            }
+
             // Generate the codebook lookup table.
             let table = CodebookBuilder::generate_lut(self.bit_order, &blocks)?;
+
+            debug_assert_eq!(table.len(), table_len);
 
             Ok(Codebook {
                 table,
@@ -1381,7 +1406,7 @@ impl FiniteBitStream for BitReaderRtl<'_> {
 mod tests {
     use rand::{Rng, SeedableRng};
 
-    use super::vlc::{BitOrder, Codebook, CodebookBuilder, Entry8x8};
+    use super::vlc::{BitOrder, Codebook, CodebookBuilder, Entry8x8, Entry16x16};
     use super::{BitReaderLtr, ReadBitsLtr};
     use super::{BitReaderRtl, ReadBitsRtl};
 
@@ -1679,6 +1704,24 @@ mod tests {
         let codebook = builder.make::<Entry8x8>(&[], &[], &[]);
         assert_eq!(codebook.is_ok(), true);
         assert_eq!(codebook.unwrap().is_empty(), true);
+    }
+
+    #[test]
+    fn verify_codebook_builder_rejects_oversized_table() {
+        // Codewords one bit longer than the block width and a multiple of it cause the builder to
+        // allocate a full block for each codeword's final partial prefix. 65,536 codewords of 17
+        // bits require a lookup table of about 8.4 million entries.
+        const COUNT: u32 = 1 << 16;
+        const CODE_LEN: u8 = 17;
+
+        let codes: Vec<u32> = (0..COUNT).collect();
+        let code_lens = vec![CODE_LEN; COUNT as usize];
+        let values: Vec<u16> = (0..COUNT).map(|value| value as u16).collect();
+
+        let mut builder = CodebookBuilder::new(BitOrder::Verbatim);
+        builder.bits_per_read(8);
+
+        assert!(builder.make::<Entry16x16>(&codes, &code_lens, &values).is_err());
     }
 
     fn generate_codebook(bit_order: BitOrder) -> (Codebook<Entry8x8>, Vec<u8>, &'static str) {

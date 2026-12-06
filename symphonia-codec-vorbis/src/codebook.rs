@@ -218,6 +218,11 @@ pub struct VorbisCodebook {
 }
 
 impl VorbisCodebook {
+    /// Returns the number of entries in the codebook's lookup table.
+    pub(crate) fn table_len(&self) -> usize {
+        self.codebook.table_len()
+    }
+
     pub fn read<B: ReadBitsRtl>(bs: &mut B) -> Result<Self> {
         // Verify codebook synchronization word.
         let sync = bs.read_bits_leq32(24)?;

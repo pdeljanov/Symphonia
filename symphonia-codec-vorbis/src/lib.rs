@@ -540,8 +540,28 @@ fn read_setup(reader: &mut BufReader<'_>, ident: &IdentHeader) -> Result<Setup> 
 }
 
 fn read_codebooks(bs: &mut BitReaderRtl<'_>) -> Result<Vec<VorbisCodebook>> {
+    // The maximum number of lookup table entries across all codebooks in a setup header. A single
+    // codebook is already limited, but a setup header may contain up to 256 of them.
+    const MAX_TOTAL_TABLE_ENTRIES: usize = 1 << 23;
+
     let count = bs.read_bits_leq32(8)? + 1;
-    (0..count).map(|_| VorbisCodebook::read(bs)).collect()
+
+    let mut table_entries = 0usize;
+    let mut codebooks = Vec::with_capacity(count as usize);
+
+    for _ in 0..count {
+        let codebook = VorbisCodebook::read(bs)?;
+
+        table_entries = table_entries.saturating_add(codebook.table_len());
+
+        if table_entries > MAX_TOTAL_TABLE_ENTRIES {
+            return decode_error("vorbis: codebook lookup tables too large");
+        }
+
+        codebooks.push(codebook);
+    }
+
+    Ok(codebooks)
 }
 
 fn read_time_domain_transforms(bs: &mut BitReaderRtl<'_>) -> Result<()> {
