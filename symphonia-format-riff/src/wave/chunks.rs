@@ -363,14 +363,18 @@ impl WaveFormatChunk {
         num_channels: u16,
         len: u32,
     ) -> Result<FormatData> {
-        if len != 18 {
-            return decode_error("wav: malformed fmt_alaw chunk");
-        }
+        // WaveFormatEx ends with the size of the extra data, but some writers use the 16-byte
+        // PCMWAVEFORMAT layout for G.711, which has no extra data. FFmpeg accepts both.
+        match len {
+            16 => (),
+            18 => {
+                let extra_size = reader.read_u16()?;
 
-        let extra_size = reader.read_u16()?;
-
-        if extra_size > 0 {
-            reader.ignore_bytes(u64::from(extra_size))?;
+                if extra_size > 0 {
+                    reader.ignore_bytes(u64::from(extra_size))?;
+                }
+            }
+            _ => return decode_error("wav: malformed fmt_alaw chunk"),
         }
 
         let channels = map_wave_channel_count(num_channels)?;
@@ -382,14 +386,18 @@ impl WaveFormatChunk {
         num_channels: u16,
         len: u32,
     ) -> Result<FormatData> {
-        if len != 18 {
-            return decode_error("wav: malformed fmt_mulaw chunk");
-        }
+        // WaveFormatEx ends with the size of the extra data, but some writers use the 16-byte
+        // PCMWAVEFORMAT layout for G.711, which has no extra data. FFmpeg accepts both.
+        match len {
+            16 => (),
+            18 => {
+                let extra_size = reader.read_u16()?;
 
-        let extra_size = reader.read_u16()?;
-
-        if extra_size > 0 {
-            reader.ignore_bytes(u64::from(extra_size))?;
+                if extra_size > 0 {
+                    reader.ignore_bytes(u64::from(extra_size))?;
+                }
+            }
+            _ => return decode_error("wav: malformed fmt_mulaw chunk"),
         }
 
         let channels = map_wave_channel_count(num_channels)?;
@@ -858,4 +866,98 @@ fn map_amb_channel_count(count: u16) -> Result<Channels> {
         .into_boxed_slice();
 
     Ok(Channels::Custom(labels))
+}
+
+#[cfg(test)]
+mod tests {
+    use symphonia_core::io::BufReader;
+
+    use super::*;
+
+    const WAVE_FORMAT_ALAW: u16 = 0x0006;
+    const WAVE_FORMAT_MULAW: u16 = 0x0007;
+
+    /// Build a mono 8 kHz, 8-bit `fmt ` chunk body for `format`, followed by `extra`.
+    fn make_fmt_chunk(format: u16, extra: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&format.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // num_channels
+        buf.extend_from_slice(&8000u32.to_le_bytes()); // sample_rate
+        buf.extend_from_slice(&8000u32.to_le_bytes()); // avg_bytes_per_sec
+        buf.extend_from_slice(&1u16.to_le_bytes()); // block_align
+        buf.extend_from_slice(&8u16.to_le_bytes()); // bits_per_sample
+        buf.extend_from_slice(extra);
+        buf
+    }
+
+    /// Parse `buf` as a complete `fmt ` chunk body and check that all of it was consumed.
+    fn parse_fmt_chunk(buf: &[u8]) -> Result<WaveFormatChunk> {
+        let mut reader = BufReader::new(buf);
+        let chunk = WaveFormatChunk::parse(&mut reader, *b"fmt ", buf.len() as u32)?;
+        assert_eq!(reader.pos(), buf.len() as u64);
+        Ok(chunk)
+    }
+
+    fn assert_g711_fmt(chunk: &WaveFormatChunk, format: u16) {
+        assert_eq!(chunk.num_channels, 1);
+        assert_eq!(chunk.sample_rate, 8000);
+        assert_eq!(chunk.block_align, 1);
+
+        match (&chunk.format_data, format) {
+            (FormatData::ALaw(alaw), WAVE_FORMAT_ALAW) => {
+                assert_eq!(alaw.codec, CODEC_ID_PCM_ALAW);
+                assert_eq!(alaw.channels.count(), 1);
+            }
+            (FormatData::MuLaw(mulaw), WAVE_FORMAT_MULAW) => {
+                assert_eq!(mulaw.codec, CODEC_ID_PCM_MULAW);
+                assert_eq!(mulaw.channels.count(), 1);
+            }
+            _ => panic!("unexpected format data for format tag {format:#06x}"),
+        }
+    }
+
+    fn g711_fmt_without_extra_size_test(format: u16) {
+        // PCMWAVEFORMAT layout: 16 bytes with no cbSize field.
+        let buf = make_fmt_chunk(format, &[]);
+        assert_eq!(buf.len(), 16);
+
+        let chunk = parse_fmt_chunk(&buf).unwrap();
+        assert_g711_fmt(&chunk, format);
+    }
+
+    #[test]
+    fn parse_alaw_fmt_without_extra_size() {
+        g711_fmt_without_extra_size_test(WAVE_FORMAT_ALAW);
+    }
+
+    #[test]
+    fn parse_mulaw_fmt_without_extra_size() {
+        g711_fmt_without_extra_size_test(WAVE_FORMAT_MULAW);
+    }
+
+    #[test]
+    fn parse_g711_fmt_with_extra_size() {
+        // WAVEFORMATEX layout: 18 bytes with cbSize = 0.
+        for format in [WAVE_FORMAT_ALAW, WAVE_FORMAT_MULAW] {
+            let buf = make_fmt_chunk(format, &0u16.to_le_bytes());
+            assert_eq!(buf.len(), 18);
+
+            let chunk = parse_fmt_chunk(&buf).unwrap();
+            assert_g711_fmt(&chunk, format);
+        }
+    }
+
+    #[test]
+    fn reject_malformed_g711_fmt_length() {
+        for format in [WAVE_FORMAT_ALAW, WAVE_FORMAT_MULAW] {
+            // Too short to hold the common fields.
+            let buf = make_fmt_chunk(format, &[]);
+            assert!(parse_fmt_chunk(&buf[..14]).is_err());
+
+            // Neither the PCMWAVEFORMAT nor the WAVEFORMATEX length.
+            let buf = make_fmt_chunk(format, &[0; 4]);
+            assert_eq!(buf.len(), 20);
+            assert!(parse_fmt_chunk(&buf).is_err());
+        }
+    }
 }
