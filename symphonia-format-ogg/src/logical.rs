@@ -292,8 +292,11 @@ impl LogicalStream {
                 packet.dur = packet.dur.saturating_sub(packet.trim_start);
 
                 // If the end of the current packet exceeds the page end, trim the end. Don't trim
-                // more frames than available.
-                if next_pkt_pts > page_end_ts {
+                // more frames than available. Only the last page of a logical stream may end before
+                // its last packet does. On any other page, the granule position is wrong (some
+                // muxers write the start time of the last packet instead of its end time), and
+                // trimming would drop valid frames from the middle of the stream.
+                if page.header.is_last_page && next_pkt_pts > page_end_ts {
                     packet.trim_end = page_end_ts.abs_delta(next_pkt_pts).min(packet.dur);
                 }
 
@@ -616,5 +619,99 @@ impl LogicalStream {
         self.part_len = new_part_len;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use symphonia_core::checksum::Crc32;
+    use symphonia_core::io::{MediaSourceStream, Monitor};
+
+    use super::LogicalStream;
+    use crate::mappings;
+    use crate::page::PageReader;
+
+    const SERIAL: u32 = 1;
+
+    /// Make an OGG page containing the provided packets. Each packet must be < 255 bytes.
+    fn make_page(flags: u8, absgp: u64, sequence: u32, packets: &[&[u8]]) -> Vec<u8> {
+        let mut page = Vec::new();
+
+        page.extend_from_slice(b"OggS");
+        page.push(0); // Version.
+        page.push(flags);
+        page.extend_from_slice(&absgp.to_le_bytes());
+        page.extend_from_slice(&SERIAL.to_le_bytes());
+        page.extend_from_slice(&sequence.to_le_bytes());
+        page.extend_from_slice(&[0; 4]); // CRC, calculated below.
+        page.push(packets.len() as u8);
+        page.extend(packets.iter().map(|packet| packet.len() as u8));
+
+        for packet in packets {
+            page.extend_from_slice(packet);
+        }
+
+        let mut crc32 = Crc32::new(0);
+        crc32.process_buf_bytes(&page);
+        page[22..26].copy_from_slice(&crc32.crc().to_le_bytes());
+
+        page
+    }
+
+    /// Read every page of a single logical stream, and return the duration and end trim of each
+    /// bitstream packet.
+    fn read_packets(data: Vec<u8>) -> Vec<(u64, u64)> {
+        let mut mss = MediaSourceStream::new(Box::new(Cursor::new(data)), Default::default());
+        let mut pages = PageReader::try_new(&mut mss).unwrap();
+
+        let ident = pages.first_packet().unwrap();
+        let mapper = mappings::detect(SERIAL, ident).unwrap().unwrap();
+        let mut stream = LogicalStream::new(mapper);
+
+        let mut packets = Vec::new();
+
+        while pages.next_page(&mut mss).is_ok() {
+            stream.read_page(&pages.page()).unwrap();
+
+            while let Some(packet) = stream.next_packet() {
+                packets.push((packet.dur.get(), packet.trim_end.get()));
+            }
+        }
+
+        packets
+    }
+
+    #[test]
+    fn verify_trim_end_only_on_last_page() {
+        // Vorbis identification header: 2 channels, 48 kHz, 256 and 2048 sample block sizes.
+        let ident =
+            [b"\x01vorbis".as_slice(), &[0, 0, 0, 0, 2, 0x80, 0xbb, 0, 0], &[0; 12], &[0xb8, 1]]
+                .concat();
+        // Vorbis comment header with no vendor string or comments.
+        let comment = [b"\x03vorbis".as_slice(), &[0, 0, 0, 0, 0, 0, 0, 0, 1]].concat();
+        // Vorbis setup header with a single short block mode.
+        let setup =
+            [b"\x05vorbis".as_slice(), &[0, 0x42, 0x43, 0x56, 1, 0, 1, 0, 0], &[0; 41], &[0x04]]
+                .concat();
+        // An audio packet using the short block mode. The first audio packet has a duration of 0,
+        // and every subsequent packet has a duration of 128.
+        let audio = [0].as_slice();
+
+        let data = [
+            make_page(0x02, 0, 0, &[&ident]),
+            make_page(0x00, 0, 1, &[&comment, &setup]),
+            make_page(0x00, 128, 2, &[audio, audio]),
+            // The packet ends at 256, past the granule position of this page. This is not the last
+            // page, so the granule position is wrong and the packet must not be trimmed.
+            make_page(0x00, 200, 3, &[audio]),
+            // The packet ends at 328, past the granule position of this page. This is the last
+            // page, so the last 28 frames are padding and must be trimmed.
+            make_page(0x04, 300, 4, &[audio]),
+        ]
+        .concat();
+
+        assert_eq!(read_packets(data), [(0, 0), (128, 0), (128, 0), (100, 28)]);
     }
 }
