@@ -41,7 +41,7 @@ mod floor;
 mod residue;
 mod window;
 
-use codebook::VorbisCodebook;
+use codebook::{CodebookBudget, VorbisCodebook};
 use common::*;
 use dsp::*;
 use floor::*;
@@ -541,7 +541,8 @@ fn read_setup(reader: &mut BufReader<'_>, ident: &IdentHeader) -> Result<Setup> 
 
 fn read_codebooks(bs: &mut BitReaderRtl<'_>) -> Result<Vec<VorbisCodebook>> {
     let count = bs.read_bits_leq32(8)? + 1;
-    (0..count).map(|_| VorbisCodebook::read(bs)).collect()
+    let mut budget = CodebookBudget::new();
+    (0..count).map(|_| VorbisCodebook::read(bs, &mut budget)).collect()
 }
 
 fn read_time_domain_transforms(bs: &mut BitReaderRtl<'_>) -> Result<()> {
