@@ -56,8 +56,8 @@ fn unpack_vq_lookup_type1(
     codebook_entries: u32,
     codebook_dimensions: u16,
     lookup_values: u32,
-) -> Vec<f32> {
-    let mut vq_lookup = vec![0.0; codebook_entries as usize * codebook_dimensions as usize];
+) -> Result<Vec<f32>> {
+    let mut vq_lookup = try_zeroed_f32(codebook_entries as usize * codebook_dimensions as usize)?;
 
     for (v, value_vector) in vq_lookup.chunks_exact_mut(codebook_dimensions as usize).enumerate() {
         let lookup_offset = v as u32;
@@ -78,7 +78,7 @@ fn unpack_vq_lookup_type1(
         }
     }
 
-    vq_lookup
+    Ok(vq_lookup)
 }
 
 /// As defined in section 3.2.1 of the Vorbis I specification.
@@ -89,8 +89,8 @@ fn unpack_vq_lookup_type2(
     sequence_p: bool,
     codebook_entries: u32,
     codebook_dimensions: u16,
-) -> Vec<f32> {
-    let mut vq_lookup = vec![0.0; codebook_entries as usize * codebook_dimensions as usize];
+) -> Result<Vec<f32>> {
+    let mut vq_lookup = try_zeroed_f32(codebook_entries as usize * codebook_dimensions as usize)?;
 
     for (lookup_offset, value_vector) in
         vq_lookup.chunks_exact_mut(codebook_dimensions as usize).enumerate()
@@ -107,7 +107,7 @@ fn unpack_vq_lookup_type2(
         }
     }
 
-    vq_lookup
+    Ok(vq_lookup)
 }
 
 fn synthesize_codewords(code_lens: &[u8]) -> Result<Vec<u32>> {
@@ -127,7 +127,7 @@ fn synthesize_codewords(code_lens: &[u8]) -> Result<Vec<u32>> {
     // lengths < N to account for jumping between nodes.
     //
     // This algorithm is a modified version of the one found in the Vorbis reference implementation.
-    let mut codewords = Vec::new();
+    let mut codewords = try_with_capacity::<u32>(code_lens.len())?;
 
     let mut next_codeword = [0u32; 33];
 
@@ -211,6 +211,62 @@ fn synthesize_codewords(code_lens: &[u8]) -> Result<Vec<u32>> {
     Ok(codewords)
 }
 
+/// The maximum number of bytes that all codebooks in a setup header may use, combined.
+///
+/// A setup header may contain up to 256 codebooks. A few bits of the setup header can expand into
+/// a codebook that needs hundreds of megabytes for its entries, VQ lookup table, and decoding
+/// table, so without a combined limit a tiny stream could force many gigabytes of allocations.
+/// Setup headers written by libvorbis need less than 2 MB, so 16 MiB leaves an 8x margin while
+/// staying bounded on memory-constrained devices.
+const MAX_TOTAL_CODEBOOK_BYTES: usize = 16 * 1024 * 1024;
+
+/// Tracks cumulative bytes allocated across all codebooks in a setup header.
+///
+/// Temporary per-codebook buffers (such as `code_lens`, `code_values`, `code_words`, and
+/// `multiplicands`) are charged and not refunded when `VorbisCodebook::read` returns, so the
+/// budget is strictly conservative with respect to live retained memory.
+pub(crate) struct CodebookBudget {
+    remaining: usize,
+}
+
+impl CodebookBudget {
+    pub(crate) fn new() -> Self {
+        CodebookBudget { remaining: MAX_TOTAL_CODEBOOK_BYTES }
+    }
+
+    fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    /// Consumes `bytes` from the budget, or returns an error if the budget would be exceeded.
+    fn consume(&mut self, bytes: usize) -> Result<()> {
+        match self.remaining.checked_sub(bytes) {
+            Some(remaining) => {
+                self.remaining = remaining;
+                Ok(())
+            }
+            None => decode_error("vorbis: codebooks exceed the memory limit"),
+        }
+    }
+}
+
+/// Allocates an empty vector with capacity for `len` elements, or returns an error if the
+/// allocation fails.
+fn try_with_capacity<T>(len: usize) -> Result<Vec<T>> {
+    let mut vec = Vec::new();
+    if vec.try_reserve_exact(len).is_err() {
+        return decode_error("vorbis: codebook allocation failed");
+    }
+    Ok(vec)
+}
+
+/// Allocates a vector of `len` zeros, or returns an error if the allocation fails.
+fn try_zeroed_f32(len: usize) -> Result<Vec<f32>> {
+    let mut vec = try_with_capacity(len)?;
+    vec.resize(len, 0.0);
+    Ok(vec)
+}
+
 pub struct VorbisCodebook {
     codebook: Codebook<Entry32x32>,
     dimensions: u16,
@@ -218,7 +274,7 @@ pub struct VorbisCodebook {
 }
 
 impl VorbisCodebook {
-    pub fn read<B: ReadBitsRtl>(bs: &mut B) -> Result<Self> {
+    pub fn read<B: ReadBitsRtl>(bs: &mut B, budget: &mut CodebookBudget) -> Result<Self> {
         // Verify codebook synchronization word.
         let sync = bs.read_bits_leq32(24)?;
 
@@ -245,11 +301,14 @@ impl VorbisCodebook {
             return decode_error("vorbis: codebook entries too large (report this)");
         }
 
+        // Account for the per-entry codeword lengths, values, and synthesized codewords.
+        budget.consume(codebook_entries as usize * (size_of::<u8>() + 2 * size_of::<u32>()))?;
+
         // Ordered flag.
         let is_length_ordered = bs.read_bool()?;
 
-        let mut code_lens = Vec::<u8>::with_capacity(codebook_entries as usize);
-        let mut code_values = Vec::<u32>::with_capacity(codebook_entries as usize);
+        let mut code_lens = try_with_capacity::<u8>(codebook_entries as usize)?;
+        let mut code_values = try_with_capacity::<u32>(codebook_entries as usize)?;
 
         if !is_length_ordered {
             // Codeword list is not length ordered.
@@ -299,14 +358,14 @@ impl VorbisCodebook {
 
                 let num = bs.read_bits_leq32(num_bits)?;
 
+                if num > codebook_entries - cur_entry {
+                    return decode_error("vorbis: invalid codebook");
+                }
+
                 code_lens.extend(std::iter::repeat_n(cur_len as u8, num as usize));
 
                 cur_len += 1;
                 cur_entry += num;
-
-                if cur_entry > codebook_entries {
-                    return decode_error("vorbis: invalid codebook");
-                }
 
                 if cur_entry == codebook_entries {
                     break;
@@ -347,10 +406,30 @@ impl VorbisCodebook {
                     _ => unreachable!(),
                 };
 
-                let mut multiplicands = Vec::<u16>::new();
+                // Account for the multiplicands and the unpacked VQ lookup table.
+                let vq_lookup_len = codebook_entries as usize * codebook_dimensions as usize;
+                budget.consume(
+                    lookup_values as usize * size_of::<u16>() + vq_lookup_len * size_of::<f32>(),
+                )?;
 
-                for _ in 0..lookup_values {
-                    multiplicands.push(bs.read_bits_leq32(value_bits)? as u16);
+                // Grow `multiplicands` lazily up to `lookup_values` so a truncated header fails on
+                // EOF without eagerly allocating the full vector.
+                const INITIAL_MULTIPLICANDS_CAP: usize = 4096;
+                let lookup_values_usize = lookup_values as usize;
+                let mut multiplicands =
+                    try_with_capacity::<u16>(lookup_values_usize.min(INITIAL_MULTIPLICANDS_CAP))?;
+
+                for _ in 0..lookup_values_usize {
+                    let value = bs.read_bits_leq32(value_bits)? as u16;
+                    if multiplicands.len() == multiplicands.capacity() {
+                        let remaining = lookup_values_usize - multiplicands.len();
+                        let grow =
+                            remaining.min(multiplicands.capacity().max(INITIAL_MULTIPLICANDS_CAP));
+                        if multiplicands.try_reserve_exact(grow).is_err() {
+                            return decode_error("vorbis: codebook allocation failed");
+                        }
+                    }
+                    multiplicands.push(value);
                 }
 
                 let vq_lookup = match lookup_type {
@@ -362,7 +441,7 @@ impl VorbisCodebook {
                         codebook_entries,
                         codebook_dimensions,
                         lookup_values,
-                    ),
+                    )?,
                     2 => unpack_vq_lookup_type2(
                         &multiplicands,
                         min_value,
@@ -370,7 +449,7 @@ impl VorbisCodebook {
                         sequence_p,
                         codebook_entries,
                         codebook_dimensions,
-                    ),
+                    )?,
                     _ => unreachable!(),
                 };
 
@@ -382,13 +461,24 @@ impl VorbisCodebook {
         // Generate a canonical list of codewords given the set of codeword lengths.
         let code_words = synthesize_codewords(&code_lens)?;
 
-        // Finally, generate the codebook with a reverse (LSb) bit order.
-        let mut builder = CodebookBuilder::new(BitOrder::Reverse);
-
         // Read in 4-8 bit-wide blocks.
-        builder.bits_per_read(code_lens.iter().max().copied().unwrap_or(0).clamp(4, 8));
+        let bits_per_read = code_lens.iter().max().copied().unwrap_or(0).clamp(4, 8);
 
-        let codebook = builder.make::<Entry32x32>(&code_words, &code_lens, &code_values)?;
+        // Finally, generate the codebook with a reverse (LSb) bit order, bounded by the remaining
+        // setup header memory budget.
+        let mut builder = CodebookBuilder::new(BitOrder::Reverse);
+        builder.bits_per_read(bits_per_read);
+        builder.max_table_bytes(budget.remaining());
+
+        let codebook = match builder.make::<Entry32x32>(&code_words, &code_lens, &code_values) {
+            Ok(codebook) => codebook,
+            Err(err) if err.kind() == std::io::ErrorKind::OutOfMemory => {
+                return decode_error("vorbis: codebooks exceed the memory limit");
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        budget.consume(codebook.table_bytes())?;
 
         Ok(VorbisCodebook { codebook, dimensions: codebook_dimensions, vq_vec })
     }
@@ -423,7 +513,10 @@ impl VorbisCodebook {
 
 #[cfg(test)]
 mod tests {
-    use super::{ilog, lookup1_values, synthesize_codewords};
+    use symphonia_core::errors::{Error, Result};
+    use symphonia_core::io::BitReaderRtl;
+
+    use super::{CodebookBudget, VorbisCodebook, ilog, lookup1_values, synthesize_codewords};
 
     #[test]
     fn verify_ilog() {
@@ -487,5 +580,216 @@ mod tests {
         // These codebooks are overspecified and shouldn't panic.
         assert!(synthesize_codewords(&[1, 1, 1]).is_err());
         assert!(synthesize_codewords(&[1, 1, 32]).is_err());
+    }
+
+    /// Packs values into bytes least-significant bit first, the order in which Vorbis headers are
+    /// read.
+    #[derive(Default)]
+    struct BitWriterRtl {
+        buf: Vec<u8>,
+        num_bits: usize,
+    }
+
+    impl BitWriterRtl {
+        fn write(&mut self, value: u32, num_bits: u32) {
+            for i in 0..num_bits {
+                if self.num_bits % 8 == 0 {
+                    self.buf.push(0);
+                }
+                if (value >> i) & 1 == 1 {
+                    *self.buf.last_mut().unwrap() |= 1 << (self.num_bits % 8);
+                }
+                self.num_bits += 1;
+            }
+        }
+    }
+
+    /// Writes a length-ordered codebook starting at `start_len` with `counts[i]` codewords of
+    /// length `start_len + i`.
+    fn write_length_ordered_codebook(
+        bw: &mut BitWriterRtl,
+        dimensions: u16,
+        start_len: u32,
+        counts: &[u32],
+        lookup_type: u32,
+    ) {
+        let entries: u32 = counts.iter().sum();
+        bw.write(0x564342, 24); // Sync pattern.
+        bw.write(u32::from(dimensions), 16);
+        bw.write(entries, 24);
+        bw.write(1, 1); // Length-ordered.
+        bw.write(start_len - 1, 5);
+
+        let mut cur_entry = 0u32;
+        for &num in counts {
+            bw.write(num, ilog(entries - cur_entry));
+            cur_entry += num;
+        }
+
+        bw.write(lookup_type, 4);
+        if lookup_type == 1 || lookup_type == 2 {
+            bw.write(0, 32); // Minimum value.
+            bw.write(0, 32); // Delta value.
+            bw.write(0, 4); // Value bits minus 1.
+            bw.write(0, 1); // Sequence flag.
+
+            if lookup_type == 1 {
+                for _ in 0..lookup1_values(entries, dimensions) {
+                    bw.write(0, 1); // Multiplicand.
+                }
+            }
+        }
+    }
+
+    fn is_memory_limit_error<T>(result: &Result<T>) -> bool {
+        matches!(result, Err(Error::DecodeError(msg)) if msg.contains("memory limit"))
+    }
+
+    #[test]
+    fn verify_read_small_codebook() {
+        // A densely packed scalar codebook using the codeword lengths of the canonical codewords in
+        // verify_synthesize_codewords.
+        const CODEWORD_LENGTHS: &[u8] = &[2, 4, 4, 4, 4, 2, 3, 3];
+
+        let mut bw = BitWriterRtl::default();
+        bw.write(0x564342, 24); // Sync pattern.
+        bw.write(1, 16); // Dimensions.
+        bw.write(CODEWORD_LENGTHS.len() as u32, 24); // Entries.
+        bw.write(0, 1); // Not length-ordered.
+        bw.write(0, 1); // Not sparse.
+        for &len in CODEWORD_LENGTHS {
+            bw.write(u32::from(len) - 1, 5);
+        }
+        bw.write(0, 4); // Lookup type 0.
+
+        // The codewords of entries 5, 6, and 1, written most-significant bit first.
+        for (code, len) in [(0b10, 2), (0b110, 3), (0b0100, 4)] {
+            for i in (0..len).rev() {
+                bw.write(code >> i, 1);
+            }
+        }
+
+        let mut bs = BitReaderRtl::new(&bw.buf);
+        let codebook = VorbisCodebook::read(&mut bs, &mut CodebookBudget::new()).unwrap();
+
+        assert_eq!(codebook.dimensions(), 1);
+        assert_eq!(codebook.read_scalar(&mut bs).unwrap(), 5);
+        assert_eq!(codebook.read_scalar(&mut bs).unwrap(), 6);
+        assert_eq!(codebook.read_scalar(&mut bs).unwrap(), 1);
+    }
+
+    #[test]
+    fn verify_codebooks_exceeding_memory_limit_rejected() {
+        // Each codebook is within the per-codebook limits, but needs about 9 MiB, mostly for its VQ
+        // lookup table. Together, two codebooks exceed the 16 MiB setup-header budget.
+        const NUM_CODEBOOKS: usize = 4;
+
+        let mut bw = BitWriterRtl::default();
+        for _ in 0..NUM_CODEBOOKS {
+            write_length_ordered_codebook(&mut bw, 32, 16, &[65536], 1);
+        }
+
+        let mut bs = BitReaderRtl::new(&bw.buf);
+        let mut budget = CodebookBudget::new();
+
+        // A single codebook fits within the memory limit.
+        assert!(VorbisCodebook::read(&mut bs, &mut budget).is_ok());
+
+        // The second codebook exceeds the shared budget.
+        let result = (1..NUM_CODEBOOKS)
+            .try_for_each(|_| VorbisCodebook::read(&mut bs, &mut budget).map(|_| ()));
+
+        assert!(is_memory_limit_error(&result));
+    }
+
+    #[test]
+    fn verify_type2_vq_codebook_exceeding_memory_limit_rejected() {
+        // A single lookup type 2 VQ codebook of 131072 x 32 entries needs 24 MiB for multiplicands
+        // and unpacked VQ floats, exceeding the 16 MiB budget before reading any multiplicands.
+        let mut bw = BitWriterRtl::default();
+        write_length_ordered_codebook(&mut bw, 32, 17, &[131072], 2);
+
+        let mut bs = BitReaderRtl::new(&bw.buf);
+        let result = VorbisCodebook::read(&mut bs, &mut CodebookBudget::new());
+
+        assert!(is_memory_limit_error(&result));
+    }
+
+    #[test]
+    fn verify_truncated_type2_vq_codebook_fails_on_eof() {
+        // A truncated lookup type 2 header that fits in the budget fails with UnexpectedEof without
+        // eagerly allocating the full multiplicands vector.
+        let mut bw = BitWriterRtl::default();
+        write_length_ordered_codebook(&mut bw, 16, 16, &[65536], 2);
+
+        let mut bs = BitReaderRtl::new(&bw.buf);
+        let result = VorbisCodebook::read(&mut bs, &mut CodebookBudget::new());
+
+        assert!(matches!(result, Err(Error::IoError(_))));
+    }
+
+    #[test]
+    fn verify_codebook_decoding_table_exceeding_memory_limit_rejected() {
+        // A codebook of 2^17 17-bit codewords needs a decoding table of over 100 MiB.
+        let mut bw = BitWriterRtl::default();
+        write_length_ordered_codebook(&mut bw, 1, 17, &[131072], 0);
+
+        let mut bs = BitReaderRtl::new(&bw.buf);
+        let result = VorbisCodebook::read(&mut bs, &mut CodebookBudget::new());
+
+        assert!(is_memory_limit_error(&result));
+    }
+
+    #[test]
+    fn verify_deep_mixed_length_codebook_exceeding_memory_limit_rejected() {
+        // Complete 25-bit mixed-length codebook: 255/2^8 + 224/2^16 + 16384/2^25 = 1, requiring
+        // 1 + 1 + 32 + 8192 = 8226 LUT blocks (> 16 MiB).
+        const COUNTS: &[u32] = &[255, 0, 0, 0, 0, 0, 0, 0, 224, 0, 0, 0, 0, 0, 0, 0, 0, 16384];
+
+        let mut bw = BitWriterRtl::default();
+        write_length_ordered_codebook(&mut bw, 1, 8, COUNTS, 0);
+
+        let mut bs = BitReaderRtl::new(&bw.buf);
+        let result = VorbisCodebook::read(&mut bs, &mut CodebookBudget::new());
+
+        assert!(is_memory_limit_error(&result));
+    }
+
+    #[test]
+    fn verify_non_power_of_two_lut_budget_boundary() {
+        // Complete 17-bit mixed codebook: 252/2^8 + 2048/2^17 = 1, requiring 1029 LUT blocks
+        // (~2.03 MiB each). Seven copies fit in 16 MiB; the eighth exceeds it.
+        const COUNTS: &[u32] = &[252, 0, 0, 0, 0, 0, 0, 0, 0, 2048];
+
+        let mut bw = BitWriterRtl::default();
+        for _ in 0..8 {
+            write_length_ordered_codebook(&mut bw, 1, 8, COUNTS, 0);
+        }
+
+        let mut bs = BitReaderRtl::new(&bw.buf);
+        let mut budget = CodebookBudget::new();
+
+        for _ in 0..7 {
+            assert!(VorbisCodebook::read(&mut bs, &mut budget).is_ok());
+        }
+        assert!(is_memory_limit_error(&VorbisCodebook::read(&mut bs, &mut budget)));
+    }
+
+    #[test]
+    fn verify_length_ordered_run_overflow_rejected() {
+        // A length-ordered run whose count exceeds the remaining entries must return DecodeError.
+        let mut bw = BitWriterRtl::default();
+        bw.write(0x564342, 24); // Sync pattern.
+        bw.write(1, 16); // Dimensions.
+        bw.write(4, 24); // Entries.
+        bw.write(1, 1); // Length-ordered.
+        bw.write(0, 5); // Start len = 1.
+        bw.write(7, ilog(4)); // 7 > 4 entries.
+
+        let mut bs = BitReaderRtl::new(&bw.buf);
+        assert!(matches!(
+            VorbisCodebook::read(&mut bs, &mut CodebookBudget::new()),
+            Err(Error::DecodeError(_))
+        ));
     }
 }
