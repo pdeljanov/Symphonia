@@ -97,9 +97,9 @@ impl WaveFormatChunk {
 
         // Block align is redundant for this format, but ideally it should be set correctly. Log if
         // it's incorrect.
-        let expected_block_align = num_channels * (bits_per_sample / 8);
+        let expected_block_align = u32::from(num_channels) * u32::from(bits_per_sample / 8);
 
-        if block_align != expected_block_align {
+        if u32::from(block_align) != expected_block_align {
             info!("fmt_pcm expected block align of {}, got {}", expected_block_align, block_align);
         }
 
@@ -858,4 +858,14 @@ fn map_amb_channel_count(count: u16) -> Result<Channels> {
         .into_boxed_slice();
 
     Ok(Channels::Custom(labels))
+}
+
+#[test]
+fn test_read_pcm_fmt_block_align_overflow() {
+    use symphonia_core::io::BufReader;
+
+    let mut reader = BufReader::new(&[]);
+    let result = WaveFormatChunk::read_pcm_fmt(&mut reader, 4, 32, 16_384, 16);
+
+    assert!(matches!(result, Err(Error::DecodeError("riff: invalid channel count"))));
 }
