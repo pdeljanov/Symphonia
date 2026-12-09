@@ -8,9 +8,10 @@
 use bitstream_io::BitWriter;
 
 use symphonia_core::audio::{Audio, Position};
+use symphonia_core::codecs::audio::AudioDecoder;
 use symphonia_core::errors::Error;
 
-use super::{ElementSpec, ID_SCE, decode, finish, lc_asc, new_decoder_asc, put_element};
+use super::{ElementSpec, ID_CPE, ID_SCE, decode, finish, lc_asc, new_decoder_asc, put_element};
 
 #[test]
 fn verify_incomplete_frames_rejected() {
@@ -45,4 +46,42 @@ fn verify_incomplete_frames_rejected() {
     // Subsequent valid stereo frames still decode cleanly.
     decode(&mut dec, &full_packet).unwrap();
     assert_eq!(dec.buf.frames(), 1024);
+}
+
+#[test]
+fn verify_element_channel_bounds() {
+    let mut stereo = new_decoder_asc(lc_asc(2)).unwrap();
+    assert!(
+        matches!(stereo.set_pair(0, 1, true), Err(Error::DecodeError(_))),
+        "a pair cannot start at the final channel"
+    );
+    assert!(
+        matches!(stereo.set_pair(0, 2, false), Err(Error::DecodeError(_))),
+        "an element cannot start past the final channel"
+    );
+    assert!(stereo.pairs.is_empty(), "rejected elements must not be learned");
+}
+
+#[test]
+fn verify_corrupt_initial_packet_does_not_poison_decoder() {
+    // 2-channel: an all-zero packet starts pushing an SCE before hitting EOF; pairs must roll
+    // back so a subsequent stereo CPE packet succeeds, and reset() allows switching between
+    // stereo (1x CPE) and dual-mono (2x SCE).
+    let mut dec2 = new_decoder_asc(lc_asc(2)).unwrap();
+    assert!(decode(&mut dec2, &[0u8; 5]).is_err());
+    assert!(dec2.pairs.is_empty());
+
+    let mut stereo = BitWriter::new(Vec::new());
+    let stereo_cpe =
+        ElementSpec { id: ID_CPE, speakers: &[Position::FRONT_LEFT, Position::FRONT_RIGHT] };
+    put_element(&mut stereo, &stereo_cpe, 0);
+    decode(&mut dec2, &finish(stereo)).unwrap();
+
+    dec2.reset();
+    let mut dual_mono = BitWriter::new(Vec::new());
+    let left_sce = ElementSpec { id: ID_SCE, speakers: &[Position::FRONT_LEFT] };
+    let right_sce = ElementSpec { id: ID_SCE, speakers: &[Position::FRONT_RIGHT] };
+    put_element(&mut dual_mono, &left_sce, 0);
+    put_element(&mut dual_mono, &right_sce, 1);
+    decode(&mut dec2, &finish(dual_mono)).unwrap();
 }

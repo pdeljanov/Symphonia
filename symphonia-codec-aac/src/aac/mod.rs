@@ -109,6 +109,9 @@ impl AacDecoder {
     }
 
     fn set_pair(&mut self, pair_no: usize, channel: usize, pair: bool) -> Result<()> {
+        let max_channels = self.asc.channels.as_ref().map_or(0, |channels| channels.count());
+        validate!(if pair { channel + 1 } else { channel } < max_channels);
+
         if self.pairs.len() <= pair_no {
             self.pairs.push(cpe::ChannelPair::new(pair, channel, self.sbinfo));
         }
@@ -116,9 +119,6 @@ impl AacDecoder {
             validate!(self.pairs[pair_no].channel == channel);
             validate!(self.pairs[pair_no].is_pair == pair);
         }
-
-        let max_channels = self.asc.channels.as_ref().map_or(0, |channels| channels.count());
-        validate!(if pair { channel + 1 } else { channel } < max_channels);
 
         Ok(())
     }
@@ -240,20 +240,32 @@ impl AacDecoder {
 
         let mut bs = BitReaderLtr::new(packet.data);
 
+        let was_learning = self.pairs.is_empty();
+
         // Choose decode step based on the object type.
-        match self.asc.object_type {
-            AudioObjectType::Lc => self.decode_ga(&mut bs)?,
-            _ => return unsupported_error("aac: object type"),
+        let res = match self.asc.object_type {
+            AudioObjectType::Lc => self.decode_ga(&mut bs),
+            _ => unsupported_error("aac: object type"),
+        };
+
+        // Do not learn a layout from a frame that failed to decode.
+        if res.is_err() && was_learning {
+            self.pairs.clear();
         }
 
-        Ok(())
+        res
     }
 }
 
 impl AudioDecoder for AacDecoder {
     fn reset(&mut self) {
-        for pair in self.pairs.iter_mut() {
-            pair.reset();
+        if self.asc.channels.as_ref().map_or(0, |channels| channels.count()) == 1 {
+            for pair in &mut self.pairs {
+                pair.reset();
+            }
+        }
+        else {
+            self.pairs.clear();
         }
     }
 
