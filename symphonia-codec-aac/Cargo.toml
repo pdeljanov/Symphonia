@@ -18,5 +18,8 @@ lazy_static = { workspace = true }
 symphonia-core = { version = "0.6.1", path = "../symphonia-core" }
 symphonia-common = { version = "0.6.1", path = "../symphonia-common" }
 
+[dev-dependencies]
+bitstream-io = "4.10.0"
+
 [lints]
 workspace = true

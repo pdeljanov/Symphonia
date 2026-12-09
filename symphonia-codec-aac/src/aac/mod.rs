@@ -214,6 +214,11 @@ impl AacDecoder {
                 _ => unreachable!(),
             };
         }
+        // Ensure every configured output channel was decoded before synthesizing into the
+        // uninitialized audio buffer.
+        let num_channels = self.asc.channels.as_ref().map_or(0, |channels| channels.count());
+        validate!(cur_ch == num_channels);
+
         let rate_idx = GASubbandInfo::find_idx(self.asc.sample_rate);
         for pair in 0..cur_pair {
             self.pairs[pair].synth_audio(&mut self.dsp, &mut self.buf, rate_idx);
@@ -302,3 +307,6 @@ impl RegisterableAudioDecoder for AacDecoder {
         )]
     }
 }
+
+#[cfg(test)]
+mod tests;
