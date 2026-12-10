@@ -449,3 +449,76 @@ fn read_stream_info_block<B: ReadBytes + FiniteStream>(
 
     Ok(track)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use symphonia_core::checksum::{Crc16Ansi, Crc8Ccitt};
+    use symphonia_core::formats::prelude::*;
+    use symphonia_core::io::{MediaSourceStream, Monitor};
+
+    use super::FlacReader;
+
+    // Builds a minimal FLAC stream of 8 verbatim frames (393 bytes each) with real CRC-8/16,
+    // declaring `frame_byte_len_max` in STREAMINFO (0 = unknown).
+    fn make_test_flac(frame_byte_len_max: u32) -> Vec<u8> {
+        const NUM_FRAMES: u8 = 8;
+        const BLOCK_SIZE: u16 = 192;
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"fLaC");
+        // Last metadata block (bit 7), STREAMINFO (type 0), length 34.
+        out.extend_from_slice(&[0x80, 0x00, 0x00, 0x22]);
+        out.extend_from_slice(&BLOCK_SIZE.to_be_bytes());
+        out.extend_from_slice(&BLOCK_SIZE.to_be_bytes());
+        out.extend_from_slice(&[0; 3]); // min frame size unknown
+        out.extend_from_slice(&frame_byte_len_max.to_be_bytes()[1..]);
+
+        let packed: u64 = (8_000u64 << 44) | (15u64 << 36) | u64::from(NUM_FRAMES) * u64::from(BLOCK_SIZE);
+        out.extend_from_slice(&packed.to_be_bytes());
+        out.extend_from_slice(&[0; 16]); // MD5
+
+        for frame_idx in 0..NUM_FRAMES {
+            let start = out.len();
+            // Sync (fixed blocksize), 192 samples / 8 kHz, 1 channel / 16-bit, frame number.
+            out.extend_from_slice(&[0xff, 0xf8, 0x14, 0x08, frame_idx]);
+            let mut crc8 = Crc8Ccitt::new(0);
+            crc8.process_buf_bytes(&out[start..]);
+            out.push(crc8.crc());
+
+            // VERBATIM subframe + 192 big-endian 16-bit samples.
+            out.push(0x02);
+            for _ in 0..BLOCK_SIZE {
+                out.extend_from_slice(&[0, frame_idx]);
+            }
+
+            let mut crc16 = Crc16Ansi::new(0);
+            crc16.process_buf_bytes(&out[start..]);
+            out.extend_from_slice(&crc16.crc().to_be_bytes());
+        }
+
+        out
+    }
+
+    fn packet_count(frame_byte_len_max: u32) -> usize {
+        let data = make_test_flac(frame_byte_len_max);
+        let mss = MediaSourceStream::new(Box::new(Cursor::new(data)), Default::default());
+        let mut reader = FlacReader::try_new(mss, Default::default()).unwrap();
+
+        let mut count = 0;
+        while reader.next_packet().unwrap().is_some() {
+            count += 1;
+        }
+        count
+    }
+
+    #[test]
+    fn packets_independent_of_declared_max_frame_size() {
+        // Unknown (0), truthful (400 >= 393-byte frames), and understated (64 < frames) STREAMINFO
+        // maxima must all demux the same packets.
+        assert_eq!(packet_count(0), 8);
+        assert_eq!(packet_count(400), 8);
+        assert_eq!(packet_count(64), 8);
+    }
+}
