@@ -8,7 +8,7 @@
 use crate::chunks::*;
 use log::{debug, error, info, warn};
 use std::{
-    io::{Seek, SeekFrom},
+    io::{ErrorKind, Seek, SeekFrom},
     num::NonZero,
 };
 use symphonia_core::{
@@ -51,6 +51,7 @@ pub struct CafReader<'s> {
     metadata: MetadataLog,
     data_start_pos: u64,
     data_len: Option<u64>,
+    data_len_unknown: bool,
     packet_info: PacketInfo,
 }
 
@@ -126,8 +127,24 @@ impl FormatReader for CafReader<'_> {
 
                 let bytes_to_read = max_bytes_to_read.min(bytes_remaining);
 
-                // Calculate the packet duration.
-                let Some(dur) = (bytes_to_read / bytes_per_packet)
+                // With an unknown data length the end of the stream is only detected here: a
+                // short final read returns fewer bytes than requested, and the next read hits
+                // end-of-stream, which MediaSourceStream signals as an UnexpectedEof error.
+                let buf = match self.reader.read_boxed_slice(bytes_to_read as usize) {
+                    Ok(buf) => buf,
+                    Err(e) if self.data_len_unknown && e.kind() == ErrorKind::UnexpectedEof => {
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+
+                // Calculate the packet duration from the bytes actually read, since a short
+                // final read at the end of an unknown-length data chunk reads less than requested.
+                let Some(dur) = ((buf.len() as u64) / bytes_per_packet)
                     .checked_mul(frames_per_packet)
                     .map(Duration::new)
                 else {
@@ -144,8 +161,6 @@ impl FormatReader for CafReader<'_> {
                     warn!("media exceeds maximum representable duration");
                     return Ok(None);
                 };
-
-                let buf = self.reader.read_boxed_slice(bytes_to_read as usize)?;
 
                 Ok(Some(Packet::new(0, pts, dur, buf)))
             }
@@ -329,6 +344,7 @@ impl<'s> CafReader<'s> {
             metadata: opts.external_data.metadata.unwrap_or_default(),
             data_start_pos: 0,
             data_len: None,
+            data_len_unknown: false,
             packet_info: PacketInfo::Unknown,
         };
 
@@ -458,6 +474,7 @@ impl<'s> CafReader<'s> {
         let mut codec_params = AudioCodecParameters::new();
         let mut audio_desc = None;
         let mut num_frames = None;
+        let mut data_len_unknown = false;
 
         loop {
             match Chunk::read(&mut self.reader, &audio_desc)? {
@@ -471,6 +488,8 @@ impl<'s> CafReader<'s> {
                 Some(AudioData(data)) => {
                     self.data_start_pos = data.start_pos;
                     self.data_len = data.data_len;
+                    data_len_unknown = data.data_len.is_none();
+                    self.data_len_unknown = data_len_unknown;
 
                     if let Some(data_len) = self.data_len {
                         if let PacketInfo::FixedAudioPacket {
@@ -561,6 +580,13 @@ impl<'s> CafReader<'s> {
                 return decode_error("caf: missing audio description chunk");
             }
 
+            // An Audio Data chunk of unknown size must be the last chunk, and the reader is
+            // positioned at the start of the audio data, so stop reading chunks here. Checking
+            // data_len.is_none() alone would be wrong: it is also None before any data chunk.
+            if data_len_unknown {
+                break;
+            }
+
             if let Some(byte_len) = self.reader.byte_len() {
                 if self.reader.pos() == byte_len {
                     // If we've reached the end of the file, then the Audio Data chunk should have
@@ -582,5 +608,105 @@ impl<'s> CafReader<'s> {
         }
 
         Ok(track)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    fn caf_header_and_desc() -> Vec<u8> {
+        let mut bytes = Vec::new();
+
+        bytes.extend_from_slice(b"caff");
+        bytes.extend_from_slice(&1u16.to_be_bytes());
+        bytes.extend_from_slice(&0u16.to_be_bytes());
+
+        bytes.extend_from_slice(b"desc");
+        bytes.extend_from_slice(&32i64.to_be_bytes());
+        bytes.extend_from_slice(&8000f64.to_be_bytes());
+        bytes.extend_from_slice(b"lpcm");
+        bytes.extend_from_slice(&2u32.to_be_bytes()); // Integer, little-endian.
+        bytes.extend_from_slice(&2u32.to_be_bytes()); // Bytes per packet.
+        bytes.extend_from_slice(&1u32.to_be_bytes()); // Frames per packet.
+        bytes.extend_from_slice(&1u32.to_be_bytes()); // Channels per frame.
+        bytes.extend_from_slice(&16u32.to_be_bytes()); // Bits per channel.
+
+        bytes
+    }
+
+    fn caf_with_data(payload: &[u8], chunk_size: i64) -> Vec<u8> {
+        let mut bytes = caf_header_and_desc();
+
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&chunk_size.to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes()); // Edit count.
+        bytes.extend_from_slice(payload);
+
+        bytes
+    }
+
+    fn read_all_packets(bytes: Vec<u8>) -> Result<Vec<Packet>> {
+        let source = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
+        let mut reader = CafReader::try_new(source, Default::default())?;
+
+        // Bound the loop so a demuxer that never signals end-of-stream fails instead of hanging.
+        let mut packets = Vec::new();
+        for _ in 0..4 {
+            match reader.next_packet()? {
+                Some(packet) => packets.push(packet),
+                None => break,
+            }
+        }
+
+        assert!(reader.next_packet()?.is_none());
+
+        Ok(packets)
+    }
+
+    #[test]
+    fn data_chunk_with_unknown_size() -> Result<()> {
+        let payload: Vec<u8> = [1i16, -2, 3, -4].iter().flat_map(|s| s.to_le_bytes()).collect();
+
+        let packets = read_all_packets(caf_with_data(&payload, -1))?;
+
+        assert_eq!(packets.len(), 1);
+        assert_eq!(&packets[0].data[..], &payload[..]);
+        assert_eq!(packets[0].dur.get(), 4);
+
+        Ok(())
+    }
+
+    #[test]
+    fn data_chunk_with_known_size() -> Result<()> {
+        let payload: Vec<u8> = [1i16, -2, 3, -4].iter().flat_map(|s| s.to_le_bytes()).collect();
+
+        let packets = read_all_packets(caf_with_data(&payload, payload.len() as i64 + 4))?;
+
+        assert_eq!(packets.len(), 1);
+        assert_eq!(&packets[0].data[..], &payload[..]);
+        assert_eq!(packets[0].dur.get(), 4);
+
+        Ok(())
+    }
+
+    #[test]
+    fn desc_without_data_chunk() -> Result<()> {
+        let source = MediaSourceStream::new(
+            Box::new(Cursor::new(caf_header_and_desc())),
+            Default::default(),
+        );
+        let mut reader = CafReader::try_new(source, Default::default())?;
+
+        // A stream with no data chunk at all is truncated, not at end-of-stream: the base
+        // behavior is an UnexpectedEof IO error, and that must be preserved.
+        match reader.next_packet() {
+            Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+            other => panic!("expected an UnexpectedEof error, got {other:?}"),
+        }
+
+        Ok(())
     }
 }
