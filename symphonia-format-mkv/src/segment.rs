@@ -114,18 +114,6 @@ impl MatroskaTicks {
         self.0
     }
 
-    /// Convert `self` into Segment ticks using the segment timebase.
-    ///
-    /// The Segment timebase is the media timebase.
-    #[inline]
-    pub fn into_segment_ticks(self, segment_time_base: TimeBase) -> SegmentTicks {
-        // The timebase may have been reduced so it is not possible to assume a 1_000_000_000
-        // denominator.
-        let factor = (1_000_000_000 * u64::from(segment_time_base.numer.get()))
-            / u64::from(segment_time_base.denom.get());
-        SegmentTicks(self.0 / factor)
-    }
-
     /// Convert `self` into Track ticks using the track timebase.
     #[inline]
     pub fn into_track_ticks(self, track_time_base: TimeBase) -> TrackTicks {
@@ -1071,7 +1059,7 @@ impl EbmlElement<MkvSchema> for CuesElement {
 #[derive(Debug)]
 pub(crate) struct CuePointElement {
     /// Time in segment ticks.
-    pub(crate) time: MatroskaTicks,
+    pub(crate) time: SegmentTicks,
     pub(crate) positions: CueTrackPositionsElement,
 }
 
@@ -1086,7 +1074,7 @@ impl EbmlElement<MkvSchema> for CuePointElement {
             match child.element_type() {
                 MkvElement::CueTime => {
                     // Mandatory element. No schema-defined default.
-                    time = Some(MatroskaTicks(it.read_u64_no_default()?));
+                    time = Some(SegmentTicks(it.read_u64_no_default()?));
                 }
                 MkvElement::CueTrackPositions => {
                     // Mandatory element.
@@ -2179,5 +2167,38 @@ impl EbmlElement<MkvSchema> for ChapterDisplayElement {
             lang_bcp47,
             country,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use symphonia_core::io::MediaSourceStream;
+
+    use super::{CuesElement, EbmlIterator, MkvSchema, SegmentTicks};
+
+    #[test]
+    fn cue_time_is_used_as_segment_ticks() {
+        // Segment > Cues > CuePoint { CueTime=1981, CueTrackPositions { track=1,
+        // cluster=0, relative=0 } }
+        #[rustfmt::skip]
+        let bytes: &[u8] = &[
+            0x18, 0x53, 0x80, 0x67, 0x96,
+            0x1c, 0x53, 0xbb, 0x6b, 0x91,
+            0xbb, 0x8f,
+            0xb3, 0x82, 0x07, 0xbd,
+            0xb7, 0x89, 0xf7, 0x81, 0x01, 0xf1, 0x81, 0x00, 0xf0, 0x81, 0x00,
+        ];
+        let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
+        let mut it = EbmlIterator::new(mss, MkvSchema, Some(bytes.len() as u64));
+
+        it.next_header().unwrap();
+        it.push_element().unwrap();
+        let cues: CuesElement = it.next_element().unwrap();
+
+        // CueTime is in segment ticks, so it is used as the cluster timestamp directly
+        // without rescaling (1981 at the default 1/1000 timebase would become 0).
+        assert_eq!(cues.points[0].time, SegmentTicks::from(1981));
     }
 }

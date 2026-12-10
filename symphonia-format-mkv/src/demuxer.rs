@@ -391,22 +391,25 @@ impl<'s> MkvReader<'s> {
     }
 
     fn seek_track_by_ts(&mut self, id: u32, tb: TimeBase, ts: Timestamp) -> Result<SeekedTo> {
+        // Queued frames belong to the previous position.
+        self.frames.clear();
+
         log::debug!("seeking track_id={id} to ts={ts}");
 
         // If cues exist, seek to the nearest cue point.
         if let Some(cues) = &self.cues {
             let mut target_cue_point = None;
 
-            // Cue points store timestamps in Matroska ticks while the timestamp being seeked to is
-            // in signed Track ticks. Convert to unsigned Matroska ticks for iterating the cue
-            // points. If the timestamp is negative, then this is an error because cue points only
-            // contain unsigned Matroska ticks.
+            // Cue points store timestamps in segment ticks while the timestamp being seeked to
+            // is in signed Track ticks. Convert to unsigned ticks for iterating the cue points.
+            // If the timestamp is negative, then this is an error because cue points only
+            // contain unsigned ticks.
             let ts = SignedTrackTicks::from(ts)
                 .try_into_matroska_ticks(tb)
                 .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
 
             for cue_point in &cues.points {
-                if cue_point.time > ts {
+                if cue_point.time > SegmentTicks::from(ts.get()) {
                     break;
                 }
                 target_cue_point = Some(cue_point);
@@ -437,11 +440,8 @@ impl<'s> MkvReader<'s> {
                 _ => return seek_error(SeekErrorKind::Unseekable),
             };
 
-            // Convert the cue point's timestamp (Matroska ticks) into Segment ticks for the cluster
-            // state.
-            let timestamp = target_cue_point.time.into_segment_ticks(
-                self.media_info.time_base.expect("media info time base always populated"),
-            );
+            // CueTime is already in segment ticks, like the cluster timestamp.
+            let timestamp = target_cue_point.time;
 
             // Update the current cluster metadata.
             self.current_cluster =
@@ -695,5 +695,44 @@ impl From<EbmlError> for Error {
             EbmlError::ElementError(err) => err,
         };
         Error::DecodeError(msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+    use crate::segment::{SignedTrackTicks, TrackTicks};
+
+    #[test]
+    fn seek_drops_queued_frames() {
+        let mss =
+            MediaSourceStream::new(Box::new(Cursor::new(Vec::<u8>::new())), Default::default());
+
+        let mut reader = MkvReader {
+            iter: EbmlIterator::new(mss, MkvSchema, Some(0)),
+            media_info: MediaInfo::new(),
+            tracks: Vec::new(),
+            track_states: HashMap::new(),
+            attachments: Vec::new(),
+            chapters: None,
+            metadata: MetadataLog::default(),
+            cues: None,
+            current_cluster: None,
+            frames: VecDeque::from([Frame {
+                track_num: 1,
+                pts: SignedTrackTicks::from(5000),
+                dur: TrackTicks::from(10),
+                data: Box::new([]),
+            }]),
+        };
+
+        let tb = TimeBase::new(NonZero::new(1).unwrap(), NonZero::new(1000).unwrap());
+
+        // The stale queued frame must not satisfy a seek to an earlier time; with no
+        // elements left to read the seek is out of range instead.
+        assert!(reader.seek_track_by_ts_atomic(1, tb, Timestamp::new(0)).is_err());
+        assert!(reader.frames.is_empty());
     }
 }
