@@ -310,8 +310,9 @@ impl SoundChunk {
 
 impl ParseChunk for SoundChunk {
     fn parse<B: ReadBytes>(reader: &mut B, _: [u8; 4], len: u32) -> Result<SoundChunk> {
-        // Validate minimum size.
-        if len < 8 {
+        // Validate minimum size. A length of 0 is the exception: ffmpeg leaves it unset when
+        // encoding aiff to a pipe, where the data extends to the end of the stream.
+        if len != 0 && len < 8 {
             return decode_error("aiff: invalid chunk size for sound chunk");
         }
 
@@ -322,17 +323,24 @@ impl ParseChunk for SoundChunk {
             return unsupported_error("aiff: no support for aiff block-aligned data");
         }
 
-        if offset > len - 8 {
-            return decode_error("aiff: sound data offset too large");
+        // An unknown length (0, or u32::MAX as in the wave reader) has no bound to check the
+        // offset against.
+        let data_len = if len == 0 || len == u32::MAX {
+            None
         }
+        else {
+            if offset > len - 8 {
+                return decode_error("aiff: sound data offset too large");
+            }
+
+            Some(len - offset - 8)
+        };
 
         reader.ignore_bytes(u64::from(offset))?;
 
         let data_start_pos = reader.pos();
 
-        // TODO: FFmpeg seems to set the chunk length to 0 when streaming. This, however, doesn't
-        // appear to be well supported, event by FFmpeg.
-        Ok(SoundChunk { len: Some(len - offset - 8), offset, block_size, data_start_pos })
+        Ok(SoundChunk { len: data_len, offset, block_size, data_start_pos })
     }
 }
 

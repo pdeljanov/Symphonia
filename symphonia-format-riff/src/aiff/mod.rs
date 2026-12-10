@@ -6,7 +6,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use std::collections::HashMap;
-use std::io::{Seek, SeekFrom};
+use std::io::{ErrorKind, Seek, SeekFrom};
 use std::sync::Arc;
 
 use symphonia_core::codecs::CodecParameters;
@@ -77,10 +77,10 @@ impl<'s> AiffReader<'s> {
             return unsupported_error("aiff: missing aiff riff stream marker");
         }
 
-        // The length of the top-level FORM chunk. Must be atleast 4 bytes.
+        // The length of the top-level FORM chunk. Must be atleast 4 bytes, unless it is 0.
         let riff_len = mss.read_be_u32()?;
 
-        if riff_len < 4 {
+        if riff_len < 4 && riff_len != 0 {
             return decode_error("aiff: invalid riff length");
         }
 
@@ -91,8 +91,15 @@ impl<'s> AiffReader<'s> {
             return unsupported_error("aiff: riff form is not aiff or aifc");
         }
 
+        // When ffmpeg encodes aiff to a pipe it cannot seek back to patch the sizes, so the
+        // FORM (and SSND) chunk lengths are left at 0 since the size is not known ahead of
+        // time. Like the wave reader, treat 0 (and u32::MAX) as an unknown length extending
+        // to the end of the stream.
+        let riff_data_len =
+            if riff_len == 0 || riff_len == u32::MAX { None } else { Some(riff_len - 4) };
+
         let mut riff_chunks =
-            ChunksReader::<RiffAiffChunks>::new(Some(riff_len - 4), ByteOrder::BigEndian);
+            ChunksReader::<RiffAiffChunks>::new(riff_data_len, ByteOrder::BigEndian);
 
         // Chunks can be read in any order, so collect them to be processed later.
         let mut comm = None;
@@ -107,7 +114,32 @@ impl<'s> AiffReader<'s> {
         let mut builder = MetadataBuilder::new(AIFF_METADATA_INFO);
 
         // Scan over all chunks.
-        while let Some(chunk) = riff_chunks.next(&mut mss)? {
+        loop {
+            let chunk = match riff_chunks.next(&mut mss) {
+                Ok(chunk) => chunk,
+
+                // With an unknown FORM length the chunk reader has no parent boundary to stop
+                // at, so reaching the end of the stream while looking for the next chunk is an
+                // UnexpectedEof error. If the sound data chunk was already found with a known
+                // length (and skipped above), that EOF is simply the end of the chunks.
+                // Without a sound chunk the EOF means required chunks are missing or truncated,
+                // so the error propagates as before.
+                Err(Error::IoError(err))
+                    if riff_data_len.is_none()
+                        && matches!(&ssnd, Some(SoundChunk { len: Some(_), .. }))
+                        && err.kind() == ErrorKind::UnexpectedEof =>
+                {
+                    break;
+                }
+
+                Err(err) => return Err(err),
+            };
+
+            let Some(chunk) = chunk
+            else {
+                break;
+            };
+
             match chunk {
                 RiffAiffChunks::Common(chunk) => {
                     // Only one common chunk is allowed.
@@ -471,5 +503,121 @@ impl FormatReader for AiffReader<'_> {
         Self: 's,
     {
         self.reader
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    // Stereo 16-bit big-endian PCM samples, as written by ffmpeg.
+    fn payload() -> Vec<u8> {
+        [1i16, -2, 3, -4, 5, -6, 7, -8].iter().flat_map(|s| s.to_be_bytes()).collect()
+    }
+
+    /// An AIFF stream mirroring a file ffmpeg wrote to a pipe, with the FORM and SSND lengths
+    /// given by the caller (0 when the size was unknown at write time).
+    fn aiff(form_len: Option<u32>, ssnd_len: Option<u32>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+
+        bytes.extend_from_slice(b"FORM");
+        bytes.extend_from_slice(&form_len.unwrap_or(0).to_be_bytes());
+        bytes.extend_from_slice(b"AIFF");
+
+        // COMM: 2 channels, 0 frames (unknown), 16 bits per sample, 44100 Hz as an 80-bit
+        // extended float (40 0E AC44 0000 0000 0000).
+        bytes.extend_from_slice(b"COMM");
+        bytes.extend_from_slice(&18u32.to_be_bytes());
+        bytes.extend_from_slice(&2u16.to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(&16u16.to_be_bytes());
+        bytes.extend_from_slice(&[0x40, 0x0E, 0xAC, 0x44, 0, 0, 0, 0, 0, 0]);
+
+        // SSND: offset and block size, then the sound data.
+        let payload = payload();
+        bytes.extend_from_slice(b"SSND");
+        bytes.extend_from_slice(&ssnd_len.unwrap_or(0).to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(&payload);
+
+        bytes
+    }
+
+    fn read_all_packets(bytes: Vec<u8>) -> Vec<Packet> {
+        let source = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
+        let mut reader = AiffReader::try_new(source, Default::default()).unwrap();
+
+        let Some(CodecParameters::Audio(params)) = &reader.tracks()[0].codec_params else {
+            panic!("expected audio codec parameters");
+        };
+        assert_eq!(params.sample_rate, Some(44100));
+        assert_eq!(params.channels.as_ref().map(|c| c.count()), Some(2));
+        assert_eq!(params.bits_per_sample, Some(16));
+
+        // Bound the loop so a demuxer that never signals end-of-stream fails instead of hanging.
+        let mut packets = Vec::new();
+        for _ in 0..4 {
+            match reader.next_packet().unwrap() {
+                Some(packet) => packets.push(packet),
+                None => break,
+            }
+        }
+
+        assert!(reader.next_packet().unwrap().is_none());
+
+        packets
+    }
+
+    #[test]
+    fn unknown_form_and_ssnd_lengths_read_to_end_of_stream() {
+        // The layout ffmpeg produces when writing aiff to a pipe: FORM and SSND lengths of 0.
+        let packets = read_all_packets(aiff(None, None));
+
+        assert_eq!(packets.len(), 1);
+        assert_eq!(&packets[0].data[..], &payload()[..]);
+        assert_eq!(packets[0].dur.get(), 4);
+    }
+
+    #[test]
+    fn unknown_form_with_known_ssnd_length_reads_to_end_of_stream() {
+        // FORM length unknown, but the SSND length is known and no chunk follows the audio.
+        // Skipping the sound data leaves the reader at EOF while looking for the next chunk.
+        let ssnd_len = 8 + payload().len() as u32;
+
+        let packets = read_all_packets(aiff(None, Some(ssnd_len)));
+
+        assert_eq!(packets.len(), 1);
+        assert_eq!(&packets[0].data[..], &payload()[..]);
+        assert_eq!(packets[0].dur.get(), 4);
+    }
+
+    #[test]
+    fn unknown_form_without_sound_chunk_still_errors() {
+        // An unknown FORM length must not turn a truncated stream into a valid empty one: with
+        // no sound chunk found, an EOF while scanning is still an error. The truncated lengths
+        // are the FORM header alone, and the FORM header plus the whole COMM chunk.
+        for truncated_len in [12, 12 + 8 + 18] {
+            let mut bytes = aiff(None, None);
+            bytes.truncate(truncated_len);
+
+            let source =
+                MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
+            assert!(AiffReader::try_new(source, Default::default()).is_err());
+        }
+    }
+
+    #[test]
+    fn correctly_sized_lengths_are_unchanged() {
+        let ssnd_len = 8 + payload().len() as u32;
+        let form_len = 4 + (8 + 18) + (8 + ssnd_len);
+
+        let packets = read_all_packets(aiff(Some(form_len), Some(ssnd_len)));
+
+        assert_eq!(packets.len(), 1);
+        assert_eq!(&packets[0].data[..], &payload()[..]);
+        assert_eq!(packets[0].dur.get(), 4);
     }
 }
