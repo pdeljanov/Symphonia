@@ -7,6 +7,7 @@
 
 /// `PacketInfo` helps to simulate packetization over a number of blocks of data.
 /// In case the codec is blockless the block size equals one full audio frame in bytes.
+use std::io::ErrorKind;
 use std::marker::PhantomData;
 use std::num::NonZero;
 
@@ -420,11 +421,29 @@ pub fn next_packet(
         Err(_) => return Ok(None),
     };
 
-    let dur = Duration::from(blocks_per_packet * packet_info.frames_per_block.get());
     let pkt_len = blocks_per_packet * packet_info.block_size.get();
 
-    // Copy the frames.
-    let packet_buf = reader.read_boxed_slice(pkt_len as usize)?;
+    // Copy the frames. With an unknown data chunk length (signalled by a data end position of
+    // u64::MAX) the end of the stream is only detected here: MediaSourceStream signals it as an
+    // UnexpectedEof error on a zero-byte read, which is the end of the packet stream.
+    let packet_buf = match reader.read_boxed_slice(pkt_len as usize) {
+        Ok(buf) => buf,
+        Err(err) if data_end_pos == u64::MAX && err.kind() == ErrorKind::UnexpectedEof => {
+            return Ok(None);
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    if packet_buf.is_empty() {
+        return Ok(None);
+    }
+
+    // Derive the duration from the bytes actually read, since a short final read at the end of
+    // an unknown-length data chunk reads less than requested.
+    let dur = Duration::from(
+        (packet_buf.len() as u64 / packet_info.block_size.get())
+            * packet_info.frames_per_block.get(),
+    );
 
     Ok(Some(Packet::new(0, pts, dur, packet_buf)))
 }
