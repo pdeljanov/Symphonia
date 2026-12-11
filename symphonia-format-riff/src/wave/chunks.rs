@@ -31,6 +31,10 @@ use log::info;
 
 use super::WAVE_METADATA_INFO;
 
+/// The speaker positions defined for the WAVE channel mask, from `SPEAKER_FRONT_LEFT` to
+/// `SPEAKER_TOP_BACK_RIGHT`.
+const WAVE_SPEAKER_POSITIONS_MASK: u32 = 0x3ffff;
+
 pub struct WaveFormatChunk {
     /// The number of channels.
     pub num_channels: u16,
@@ -337,15 +341,7 @@ impl WaveFormatChunk {
             _ => {
                 // For PCM audio, use the channel mask and number of channels to map to positioned
                 // channels.
-
-                // Fix the channel mask if it is invalid for the stated number of channels.
-                let channel_mask = fix_wave_channel_mask(channel_mask, num_channels);
-
-                // Try to map the channel mask to positioned channels.
-                match Position::from_wave_channel_mask(channel_mask) {
-                    Some(positions) => Channels::Positioned(positions),
-                    _ => return unsupported_error("wav: too many channels in mask for fmt_ext"),
-                }
+                map_wave_channel_mask(channel_mask, num_channels)
             }
         };
 
@@ -685,9 +681,11 @@ fn fix_wave_channel_mask(mut channel_mask: u32, num_channels: u16) -> u32 {
 
     // Check that the number of ones in the channel mask match the number of channels.
     if channel_diff > 0 {
-        // Too few ones in mask so add extra ones above the most significant one
+        // Too few ones in mask so add extra ones above the most significant one. Ones that would
+        // be shifted beyond the width of the mask are dropped.
         let shift = 32 - (!channel_mask).leading_ones();
-        channel_mask |= ((1 << channel_diff) - 1) << shift;
+        let ones = 1u64.checked_shl(channel_diff as u32).map_or(u64::MAX, |bit| bit - 1);
+        channel_mask |= (ones << shift) as u32;
     }
     else {
         // Too many ones in mask so remove the most significant extra ones
@@ -705,11 +703,81 @@ fn test_fix_channel_mask() {
     // Too few
     assert_eq!(fix_wave_channel_mask(0, 9), 0b111111111);
     assert_eq!(fix_wave_channel_mask(0b101000, 5), 0b111101000);
+    assert_eq!(fix_wave_channel_mask(0, 40), 0xffffffff);
+    assert_eq!(fix_wave_channel_mask(0x80000000, 2), 0x80000000);
 
     // Too many
     assert_eq!(fix_wave_channel_mask(0b1111111, 0), 0);
     assert_eq!(fix_wave_channel_mask(0b101110111010, 5), 0b10111010);
     assert_eq!(fix_wave_channel_mask(0xFFFFFFFF, 8), 0b11111111);
+}
+
+/// Map a WAVE_FORMAT_EXTENSIBLE channel mask and channel count to a set of channels.
+fn map_wave_channel_mask(channel_mask: u32, num_channels: u16) -> Channels {
+    // Fix the channel mask if it is invalid for the stated number of channels, and try to map it
+    // to positioned channels.
+    if let Some(positions) =
+        Position::from_wave_channel_mask(fix_wave_channel_mask(channel_mask, num_channels))
+    {
+        return Channels::Positioned(positions);
+    }
+
+    // The mask has fewer valid speaker positions than there are channels. Per the
+    // WAVEFORMATEXTENSIBLE specification (dwChannelMask), the channels in the mask come first in
+    // the order of their bits, and any channels beyond those in the mask are not assigned to a
+    // speaker position. Keep the positions given by the mask, and mark the remaining channels as
+    // discrete.
+    let positions =
+        Position::from_bits_truncate(u64::from(channel_mask & WAVE_SPEAKER_POSITIONS_MASK));
+
+    if positions.is_empty() {
+        return Channels::Discrete(num_channels);
+    }
+
+    let num_discrete = num_channels - positions.bits().count_ones() as u16;
+
+    let labels: Vec<ChannelLabel> = positions
+        .iter()
+        .map(ChannelLabel::Positioned)
+        .chain((0..num_discrete).map(ChannelLabel::Discrete))
+        .collect();
+
+    Channels::Custom(labels.into_boxed_slice())
+}
+
+#[test]
+fn test_map_wave_channel_mask() {
+    // Masks that fit the number of channels map to positioned channels.
+    assert_eq!(
+        map_wave_channel_mask(0b11, 2),
+        Channels::Positioned(Position::FRONT_LEFT | Position::FRONT_RIGHT)
+    );
+    assert_eq!(
+        map_wave_channel_mask(0, 18),
+        Channels::Positioned(Position::from_count(18).unwrap())
+    );
+
+    // No positions for more channels than speaker positions.
+    assert_eq!(map_wave_channel_mask(0, 19), Channels::Discrete(19));
+    assert_eq!(map_wave_channel_mask(0xfffc0000, 24), Channels::Discrete(24));
+    assert_eq!(map_wave_channel_mask(0, 40), Channels::Discrete(40));
+    assert_eq!(map_wave_channel_mask(0x80000000, 2), Channels::Discrete(2));
+
+    // Positions are kept, remaining channels are discrete.
+    let channels = map_wave_channel_mask(0x3ffff, 24);
+    let Channels::Custom(labels) = &channels
+    else {
+        panic!("expected custom channels");
+    };
+    assert_eq!(labels.len(), 24);
+    assert_eq!(labels[0], ChannelLabel::Positioned(Position::FRONT_LEFT));
+    assert_eq!(labels[17], ChannelLabel::Positioned(Position::TOP_REAR_RIGHT));
+    assert_eq!(labels[18], ChannelLabel::Discrete(0));
+    assert_eq!(labels[23], ChannelLabel::Discrete(5));
+
+    // Positions beyond the channel count are ignored.
+    let channels = map_wave_channel_mask(0x80000007, 2);
+    assert_eq!(channels, Channels::Positioned(Position::FRONT_LEFT | Position::FRONT_RIGHT));
 }
 
 /// Map a WAVE channel count to a set of channels.
