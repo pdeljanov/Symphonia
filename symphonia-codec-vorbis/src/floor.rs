@@ -520,6 +520,9 @@ impl Floor1 {
         floor1_x_list.push(0);
         floor1_x_list.push(1 << rangebits);
 
+        floor1_x_list_unique.insert(0);
+        floor1_x_list_unique.insert(1 << rangebits);
+
         for &class_idx in &floor1_partition_class_list[..floor1_partitions] {
             let class = &floor1_classes[class_idx as usize];
 
@@ -821,5 +824,47 @@ fn render_line(x0: u32, y0: i32, x1: u32, y1: i32, n: usize, v: &mut [f32]) {
         };
 
         *v = FLOOR1_INVERSE_DB_TABLE[y as usize];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Packs a minimal floor1 setup (1 partition, class 0 with 1 dimension, rangebits = 3)
+    // whose single class X value is `x`, LSB-first as read by BitReaderRtl.
+    fn floor1_setup_bytes(x: u32) -> Vec<u8> {
+        let fields = [(1, 5), (0, 4), (0, 3), (0, 2), (0, 8), (0, 2), (3, 4), (x, 3)];
+        let mut bits = 0u64;
+        let mut num_bits = 0u32;
+
+        for (value, width) in fields {
+            bits |= u64::from(value) << num_bits;
+            num_bits += width;
+        }
+
+        let num_bytes = ((num_bits + 7) / 8) as usize;
+
+        bits.to_le_bytes()[..num_bytes].to_vec()
+    }
+
+    #[test]
+    fn verify_floor1_x_equal_to_seed_is_rejected() {
+        let bytes = floor1_setup_bytes(0);
+        let mut bs = BitReaderRtl::new(&bytes);
+
+        match Floor1::read_setup(&mut bs, 1) {
+            Err(Error::DecodeError("vorbis: floor1, x_list is not unique")) => {}
+            Err(e) => panic!("expected x_list not unique error, got {e:?}"),
+            Ok(setup) => panic!("expected x_list not unique error, got Ok({setup:?})"),
+        }
+    }
+
+    #[test]
+    fn verify_floor1_non_duplicate_x_is_accepted() {
+        let bytes = floor1_setup_bytes(1);
+        let mut bs = BitReaderRtl::new(&bytes);
+
+        assert!(Floor1::read_setup(&mut bs, 1).is_ok());
     }
 }
