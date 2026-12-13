@@ -290,7 +290,17 @@ impl FormatReader for MpaReader<'_> {
         // In accurate seek mode, the underlying media source stream will not be seeked unless the
         // required timestamp is in the past, in which case the stream is seeked back to the start.
         match mode {
-            SeekMode::Coarse if is_seekable => self.preseek_coarse(required_ts, min_ts, max_ts)?,
+            SeekMode::Coarse if is_seekable => {
+                // An estimated duration can guide a byte seek, but only a frame scan can tell
+                // whether a timestamp at or beyond the estimate is reachable.
+                let estimated_end = self.tracks[0].duration.and_then(|dur| min_ts.checked_add(dur));
+                if max_ts.is_none() && estimated_end.is_some_and(|end| required_ts >= end) {
+                    self.preseek_accurate(required_ts, min_ts)?;
+                }
+                else {
+                    self.preseek_coarse(required_ts, min_ts, max_ts.or(estimated_end))?;
+                }
+            }
             SeekMode::Accurate => self.preseek_accurate(required_ts, min_ts)?,
             _ => (),
         };
@@ -466,7 +476,10 @@ impl<'s> MpaReader<'s> {
                 info!("estimating duration from bitrate, may be inaccurate for vbr files");
 
                 if let Some(n_mpeg_frames) = estimate_num_mpeg_frames(&mut mss) {
-                    track.with_num_frames(n_mpeg_frames * u64::from(header.num_frames()));
+                    // Only exact frame counts may be used to trim packets.
+                    track.with_duration(Duration::from(
+                        n_mpeg_frames * u64::from(header.num_frames()),
+                    ));
                 }
             }
         }
@@ -1049,6 +1062,62 @@ fn is_maybe_vbri_tag(buf: &[u8], header: &FrameHeader) -> bool {
 mod tests {
     use super::*;
     use crate::common::{ChannelMode, Emphasis, MpegVersion};
+    use std::io::Cursor;
+
+    #[test]
+    fn test_estimated_duration_does_not_limit_playback_or_seeking() {
+        // MPEG-1 Layer III at 44.1 kHz. The estimator samples the first 17 frames, so a
+        // shorter last frame makes it underestimate the stream length by one frame.
+        for (first, last) in [
+            ((0xa2, 523), (0xa0, 522)), // CBR: 160 kb/s, last frame unpadded.
+            ((0xa0, 522), (0x90, 417)), // VBR: 160 kb/s, last frame 128 kb/s.
+        ] {
+            let mut data = Vec::new();
+            for (header_byte, len) in std::iter::repeat_n(first, 17).chain([last]) {
+                data.extend_from_slice(&[0xff, 0xfb, header_byte, 0x00]);
+                data.resize(data.len() + len - MPEG_HEADER_LEN, 0);
+            }
+
+            let new_reader = || {
+                let src = Box::new(Cursor::new(data.as_slice()));
+                MpaReader::try_new(
+                    MediaSourceStream::new(src, Default::default()),
+                    Default::default(),
+                )
+                .unwrap()
+            };
+
+            let mut reader = new_reader();
+            let track = &reader.tracks()[0];
+            assert_eq!(track.duration, Some(Duration::new(19_584)));
+            assert_eq!(track.num_frames, None);
+
+            let mut samples = 0;
+            for _ in 0..18 {
+                let packet = reader.next_packet().unwrap().unwrap();
+                assert_eq!(packet.dur, Duration::new(1_152));
+                assert_eq!(packet.trim_end, Duration::ZERO);
+                samples += packet.dur.get();
+            }
+            assert!(reader.next_packet().unwrap().is_none());
+            assert_eq!(samples, 20_736);
+
+            for (mode, target, expected) in [
+                (SeekMode::Coarse, 4_608, 4_608),
+                (SeekMode::Coarse, 19_584, 19_584),
+                (SeekMode::Coarse, 20_735, 19_584),
+                (SeekMode::Accurate, 20_735, 19_584),
+            ] {
+                let mut reader = new_reader();
+                let to = SeekTo::Timestamp { ts: Timestamp::new(target), track_id: 0 };
+                let seeked = reader.seek(mode, to).unwrap();
+                assert_eq!(seeked.actual_ts, Timestamp::new(expected));
+                let packet = reader.next_packet().unwrap().unwrap();
+                assert_eq!(packet.pts, seeked.actual_ts);
+                assert_eq!(packet.dur, Duration::new(1_152));
+            }
+        }
+    }
 
     #[test]
     fn test_is_maybe_info_tag_with_crc() {
