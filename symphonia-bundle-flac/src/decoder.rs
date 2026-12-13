@@ -31,7 +31,7 @@ use super::validate::Validator;
 
 fn decorrelate_left_side(left: &[i32], side: &mut [i32]) {
     for (s, l) in side.iter_mut().zip(left) {
-        *s = *l - *s;
+        *s = l.wrapping_sub(*s);
     }
 }
 
@@ -70,14 +70,14 @@ fn decorrelate_mid_side(mid: &mut [i32], side: &mut [i32]) {
         //      - R = (2*M + (S%2) - S) / 2
         let mid = (*m << 1) | (*s & 1);
         let side = *s;
-        *m = (mid + side) >> 1;
-        *s = (mid - side) >> 1;
+        *m = mid.wrapping_add(side) >> 1;
+        *s = mid.wrapping_sub(side) >> 1;
     }
 }
 
 fn decorrelate_right_side(right: &[i32], side: &mut [i32]) {
     for (s, r) in side.iter_mut().zip(right) {
-        *s += *r;
+        *s = s.wrapping_add(*r);
     }
 }
 
@@ -339,6 +339,12 @@ enum SubFrameType {
 }
 
 fn read_subframe<B: ReadBitsLtr>(bs: &mut B, frame_bps: u32, buf: &mut [i32]) -> Result<()> {
+    // The side channel of a 32-bit stream needs 33 bits per sample, more than the 32-bit sample
+    // buffer and the bit reader handle.
+    if frame_bps > u32::BITS {
+        return unsupported_error("flac: side channels wider than 32 bits are not supported");
+    }
+
     // First sub-frame bit must always 0.
     if bs.read_bool()? {
         return decode_error("flac: subframe padding is not 0");
@@ -731,7 +737,7 @@ fn lpc_predict<const N: usize>(order: usize, coeffs: &[i32; N], coeff_shift: u32
             .map(|(&c, &sample)| c as i64 * sample as i64)
             .sum::<i64>();
 
-        buf[i] += (predicted >> coeff_shift) as i32;
+        buf[i] = buf[i].wrapping_add((predicted >> coeff_shift) as i32);
     }
 
     // If the pre-fill operation filled the entire sample buffer, return immediately.
@@ -747,6 +753,6 @@ fn lpc_predict<const N: usize>(order: usize, coeffs: &[i32; N], coeff_shift: u32
             .map(|(&c, &s)| i64::from(c) * i64::from(s))
             .sum::<i64>();
 
-        buf[i] += (predicted >> coeff_shift) as i32;
+        buf[i] = buf[i].wrapping_add((predicted >> coeff_shift) as i32);
     }
 }
