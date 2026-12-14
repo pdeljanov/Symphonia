@@ -12,37 +12,34 @@
 // in the remaining fields with default values.
 #![allow(clippy::needless_update)]
 
-use std::fs::File;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+mod decoder;
+mod json;
+mod reference;
+mod report;
+mod seek;
 
-use symphonia::core::audio::GenericAudioBufferRef;
-use symphonia::core::codecs::CodecParameters;
-use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
-use symphonia::core::errors::{Error, Result, unsupported_error};
-use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use symphonia::core::codecs::audio::AudioDecoderOptions;
+use symphonia::core::errors::{Result, unsupported_error};
 use symphonia::core::io::{MediaSourceStream, ReadOnlySource};
-use symphonia::core::meta::MetadataOptions;
 
 use clap::{Arg, ArgAction};
-use log::warn;
 
-/// The absolute maximum allowable sample delta. Around 2^-17 (-102.4dB).
-const ABS_MAX_ALLOWABLE_SAMPLE_DELTA: f32 = 0.00001;
+use decoder::DecoderInstance;
+use reference::{REF_NAME_WAV, RefDecoder, RefKind, RefProcess};
+
+/// The positions, as a percentage of the duration, that are seeked to in a report.
+const REPORT_SEEK_PERCENTAGES: [u32; 3] = [25, 50, 90];
+
+/// The number of times a decode is timed in a report. The fastest run is reported.
+const REPORT_TIMING_RUNS: usize = 3;
 
 // The absolute maximum allowable sample delta for a fully compliant MP3 decoder as specified by the
 // ISO. Around 2^-14 (-84.2dB).
 // const ABS_MAX_ALLOWABLE_SAMPLE_DELTA_MP3: f32 = 0.00006104;
-
-#[derive(Copy, Clone, Default)]
-enum RefDecoder {
-    #[default]
-    Ffmpeg,
-    Flac,
-    Mpg123,
-    Oggdec,
-}
 
 #[derive(Default)]
 struct TestOptions {
@@ -52,6 +49,8 @@ struct TestOptions {
     stop_after_fail: bool,
     keep_going: bool,
     gapless: bool,
+    tolerance: f32,
+    dump: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -62,167 +61,10 @@ struct TestResult {
     n_packets: u64,
     n_failed_packets: u64,
     abs_max_delta: f32,
+    signal_energy: f64,
+    error_energy: f64,
     tgt_unchecked_samples: u64,
     ref_unchecked_samples: u64,
-}
-
-fn build_ffmpeg_command(path: &Path, gapless: bool) -> Command {
-    let mut cmd = Command::new("ffmpeg");
-
-    // Gapless argument must come before everything else.
-    if !gapless {
-        cmd.arg("-flags2").arg("skip_manual");
-    }
-
-    cmd.arg("-nostats") // Quiet command.
-        .arg("-hide_banner")
-        .arg("-i") // Input path.
-        .arg(path)
-        .arg("-map") // Select the first audio track.
-        .arg("0:a:0")
-        .arg("-c:a") // Encode audio to pcm_s32le.
-        .arg("pcm_f32le")
-        .arg("-f") // Output in WAVE format.
-        .arg("wav")
-        .arg("-") // Pipe output to stdout.
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null()); // Pipe errors to null.
-
-    cmd
-}
-
-fn build_flac_command(path: &Path) -> Command {
-    let mut cmd = Command::new("flac");
-
-    cmd.arg("--stdout").arg("-d").arg(path).stdout(Stdio::piped()).stderr(Stdio::null());
-
-    cmd
-}
-
-fn build_mpg123_command(path: &Path, gapless: bool) -> Command {
-    let mut cmd = Command::new("mpg123");
-
-    if !gapless {
-        cmd.arg("--no-gapless");
-    }
-
-    cmd.arg("--wav").arg("-").arg("--float").arg(path).stdout(Stdio::piped()).stderr(Stdio::null());
-
-    cmd
-}
-
-fn build_oggdec_command(path: &Path) -> Command {
-    let mut cmd = Command::new("oggdec");
-    cmd.arg(path).arg("-o").arg("-").stdout(Stdio::piped()).stderr(Stdio::null());
-    cmd
-}
-
-struct RefProcess {
-    child: std::process::Child,
-}
-
-impl RefProcess {
-    fn try_spawn(decoder: RefDecoder, gapless: bool, path: &Path) -> Result<RefProcess> {
-        let mut cmd = match decoder {
-            RefDecoder::Ffmpeg => build_ffmpeg_command(path, gapless),
-            RefDecoder::Flac => build_flac_command(path),
-            RefDecoder::Mpg123 => build_mpg123_command(path, gapless),
-            RefDecoder::Oggdec => build_oggdec_command(path),
-        };
-
-        let child = cmd.spawn()?;
-        Ok(RefProcess { child })
-    }
-}
-
-#[derive(Default)]
-struct FlushStats {
-    n_packets: u64,
-    n_samples: u64,
-}
-
-struct DecoderInstance {
-    format: Box<dyn FormatReader>,
-    decoder: Box<dyn AudioDecoder>,
-    track_id: u32,
-}
-
-impl DecoderInstance {
-    fn try_open(
-        mss: MediaSourceStream<'static>,
-        fmt_opts: FormatOptions,
-        dec_opts: AudioDecoderOptions,
-    ) -> Result<DecoderInstance> {
-        // Use the default options for metadata and format readers, and the decoder.
-        let meta_opts: MetadataOptions = Default::default();
-
-        let hint = Hint::new();
-
-        let format = symphonia::default::get_probe().probe(&hint, mss, fmt_opts, meta_opts)?;
-
-        let track = match format.default_track(TrackType::Audio) {
-            Some(t) => t,
-            None => return unsupported_error("only audio tracks are supported"),
-        };
-
-        let codec_params = match &track.codec_params {
-            Some(CodecParameters::Audio(params)) => params,
-            _ => return unsupported_error("only audio tracks are supported"),
-        };
-
-        let decoder =
-            symphonia::default::get_codecs().make_audio_decoder(codec_params, &dec_opts)?;
-
-        let track_id = track.id;
-
-        Ok(DecoderInstance { format, decoder, track_id })
-    }
-
-    fn samples_per_frame(&self) -> Option<u64> {
-        self.decoder.codec_params().channels.as_ref().map(|ch| ch.count() as u64)
-    }
-
-    fn next_audio_buf(&mut self, keep_going: bool) -> Result<Option<GenericAudioBufferRef<'_>>> {
-        loop {
-            // Get the next packet.
-            let packet = match self.format.next_packet() {
-                Ok(Some(packet)) => packet,
-                Ok(None) => return Ok(None),
-                Err(Error::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    // WavReader will always return an UnexpectedEof when it ends because the
-                    // reference decoder is piping the decoded audio and cannot write out the
-                    // actual length of the media. Treat UnexpectedEof as the end of the stream.
-                    return Ok(None);
-                }
-                Err(err) => return Err(err),
-            };
-
-            // Skip packets that do not belong to the track being decoded.
-            if packet.track_id != self.track_id {
-                continue;
-            }
-
-            // Decode the packet, ignoring decode errors if `keep_going` is true.
-            match self.decoder.decode(&packet) {
-                Ok(_) => break,
-                Err(Error::DecodeError(err)) if keep_going => warn!("{err}"),
-                Err(err) => return Err(err),
-            }
-        }
-
-        Ok(Some(self.decoder.last_decoded()))
-    }
-
-    fn flush(&mut self, keep_going: bool) -> Result<FlushStats> {
-        let mut stats: FlushStats = Default::default();
-
-        while let Some(buf) = self.next_audio_buf(keep_going)? {
-            stats.n_packets += 1;
-            stats.n_samples += buf.samples_interleaved() as u64;
-        }
-
-        Ok(stats)
-    }
 }
 
 fn run_check(
@@ -241,19 +83,40 @@ fn run_check(
     let mut tgt_sample_cnt = 0;
     let mut tgt_sample_pos = 0;
 
-    let samples_per_frame = tgt_inst.samples_per_frame().unwrap_or(1);
+    // The target's output channels may only be known once the first packet has been decoded (e.g.,
+    // an implicit parametric stereo upmix), so verify the samples/frame match after that.
+    let mut samples_per_frame: u64;
+    let ref_samples_per_frame = ref_inst.samples_per_frame().unwrap_or(1);
+    let mut verified_samples_per_frame = false;
 
-    // Samples/frame must match for both decoders.
-    if samples_per_frame != ref_inst.samples_per_frame().unwrap_or(1) {
-        return unsupported_error("target and reference decoder samples per frame mismatch");
-    }
+    let mut dump =
+        opts.dump.as_ref().map(std::fs::File::create).transpose()?.map(std::io::BufWriter::new);
 
     let early_fail = 'outer: loop {
         // Decode the next target audio buffer and copy it to the target sample buffer.
         match tgt_inst.next_audio_buf(opts.keep_going)? {
-            Some(buf) => buf.copy_to_vec_interleaved(&mut tgt_sample_buf),
+            Some(buf) => {
+                samples_per_frame = buf.spec().channels().count() as u64;
+                buf.copy_to_vec_interleaved(&mut tgt_sample_buf)
+            }
             None => break 'outer false,
         };
+
+        // Samples/frame must match for both decoders.
+        if !verified_samples_per_frame {
+            if samples_per_frame != ref_samples_per_frame {
+                return unsupported_error(
+                    "target and reference decoder samples per frame mismatch",
+                );
+            }
+            verified_samples_per_frame = true;
+        }
+
+        if let Some(dump) = dump.as_mut() {
+            for sample in &tgt_sample_buf {
+                dump.write_all(&sample.to_le_bytes())?;
+            }
+        }
 
         tgt_sample_cnt = tgt_sample_buf.len();
         tgt_sample_pos = 0;
@@ -292,7 +155,7 @@ fn run_check(
                 // difference.
                 let delta = t.clamp(-1.0, 1.0) - r.clamp(-1.0, 1.0);
 
-                if delta.abs() > ABS_MAX_ALLOWABLE_SAMPLE_DELTA {
+                if delta.abs() > opts.tolerance {
                     // Print per-sample or per-packet failure nessage based on selected options.
                     if !opts.is_quiet && (opts.is_per_sample || n_failed_pkt_samples == 0) {
                         println!(
@@ -311,6 +174,8 @@ fn run_check(
                 }
 
                 acct.abs_max_delta = acct.abs_max_delta.max(delta.abs());
+                acct.signal_energy += f64::from(r.clamp(-1.0, 1.0)).powi(2);
+                acct.error_energy += f64::from(delta).powi(2);
                 acct.n_samples += 1;
 
                 if acct.n_samples % samples_per_frame == 0 {
@@ -345,31 +210,76 @@ fn run_check(
 
     Ok(())
 }
+/// Starts the reference decoder and opens its output as an audio stream.
+fn open_reference(path: &Path, opts: &TestOptions) -> Result<(RefProcess, DecoderInstance)> {
+    let mut ref_process = RefProcess::try_spawn(opts.ref_decoder.clone(), opts.gapless, path)?;
 
-fn run_test(path: &Path, opts: &TestOptions, result: &mut TestResult) -> Result<()> {
-    // 1. Start the reference decoder process.
-    let mut ref_process = RefProcess::try_spawn(opts.ref_decoder, opts.gapless, path)?;
-
-    // 2. Instantiate a Symphonia decoder for the reference process output.
     let ref_ms = Box::new(ReadOnlySource::new(match ref_process.child.stdout.take() {
         Some(s) => s,
         None => return unsupported_error("reference decoder has no stdout"),
     }));
     let ref_mss = MediaSourceStream::new(ref_ms, Default::default());
 
-    let mut ref_inst = DecoderInstance::try_open(ref_mss, Default::default(), Default::default())?;
+    let ref_inst = DecoderInstance::try_open(ref_mss, Default::default(), Default::default())?;
 
-    // 3. Instantiate a Symphonia decoder for the test target.
-    let tgt_ms = Box::new(File::open(path)?);
-    let tgt_mss = MediaSourceStream::new(tgt_ms, Default::default());
+    Ok((ref_process, ref_inst))
+}
 
-    let tgt_fmt_opts = Default::default();
-    let tgt_dec_opts = AudioDecoderOptions::default().gapless(opts.gapless);
+fn open_target(path: &Path, gapless: bool) -> Result<DecoderInstance> {
+    let tgt_mss = MediaSourceStream::new(Box::new(File::open(path)?), Default::default());
+    let tgt_dec_opts = AudioDecoderOptions::default().gapless(gapless);
 
-    let mut tgt_inst = DecoderInstance::try_open(tgt_mss, tgt_fmt_opts, tgt_dec_opts)?;
+    DecoderInstance::try_open(tgt_mss, Default::default(), tgt_dec_opts)
+}
 
-    // 4. Begin check.
+fn run_test(path: &Path, opts: &TestOptions, result: &mut TestResult) -> Result<()> {
+    let (_ref_process, mut ref_inst) = open_reference(path, opts)?;
+    let mut tgt_inst = open_target(path, opts.gapless)?;
+
     run_check(&mut ref_inst, &mut tgt_inst, opts, result)
+}
+
+/// The signal to noise ratio in dB of a decode against a reference. Infinite if they are equal.
+fn snr_db(reference: &[f32], target: &[f32]) -> f64 {
+    let mut signal = 0.0;
+    let mut error = 0.0;
+
+    for (&r, &t) in reference.iter().zip(target) {
+        let r = f64::from(r.clamp(-1.0, 1.0));
+        signal += r * r;
+        error += (f64::from(t.clamp(-1.0, 1.0)) - r).powi(2);
+    }
+
+    energy_ratio_db(signal, error)
+}
+
+fn energy_ratio_db(signal: f64, error: f64) -> f64 {
+    if error == 0.0 {
+        f64::INFINITY
+    }
+    else if signal == 0.0 {
+        f64::NEG_INFINITY
+    }
+    else {
+        10.0 * (signal / error).log10()
+    }
+}
+
+/// Seeks to a time, then writes the audio from the seeked-to frame as interleaved f32le samples.
+fn run_seek_dump(path: &Path, time: f64, dump: &Path, gapless: bool) -> Result<()> {
+    let seeked = seek::seek_and_decode(path, time, gapless)?;
+
+    let mut out = std::io::BufWriter::new(File::create(dump)?);
+    for sample in &seeked.samples {
+        out.write_all(&sample.to_le_bytes())?;
+    }
+
+    println!(
+        "required_ts={} actual_ts={} channels={}",
+        seeked.required_frame, seeked.actual_ts, seeked.channels
+    );
+
+    Ok(())
 }
 
 fn main() {
@@ -408,9 +318,42 @@ fn main() {
         .arg(
             Arg::new("decoder")
                 .long("ref")
-                .value_parser(["ffmpeg", "flac", "mpg123", "oggdec"])
-                .default_value("ffmpeg")
+                .value_parser(clap::value_parser!(RefKind))
+                .default_value(RefKind::Ffmpeg.name())
                 .help("Specify a particular decoder to be used as the reference"),
+        )
+        .arg(
+            Arg::new("ref-wav")
+                .long("ref-wav")
+                .value_parser(clap::value_parser!(PathBuf))
+                .help("Use a pre-decoded WAVE file as the reference instead of a decoder"),
+        )
+        .arg(
+            Arg::new("dump")
+                .long("dump")
+                .value_parser(clap::value_parser!(PathBuf))
+                .help("Write the target's decoded audio as interleaved f32le samples to a file"),
+        )
+        .arg(
+            Arg::new("seek")
+                .long("seek")
+                .value_parser(clap::value_parser!(f64))
+                .requires("dump")
+                .help("Seek to a time in seconds and dump the audio from there (no comparison)"),
+        )
+        .arg(
+            Arg::new("tolerance")
+                .long("tolerance")
+                .value_parser(clap::value_parser!(f32))
+                .default_value("0.00001")
+                .help("The absolute maximum allowable sample delta"),
+        )
+        .arg(
+            Arg::new("report")
+                .long("report")
+                .action(ArgAction::SetTrue)
+                .conflicts_with_all(["seek", "dump"])
+                .help("Print one machine-readable JSON object describing the file and the checks"),
         )
         .arg(
             Arg::new("no-gapless")
@@ -429,23 +372,16 @@ fn main() {
 
     let path = matches.get_one::<PathBuf>("INPUT").expect("path is a required argument");
 
-    let ref_decoder = match matches
-        .get_one::<String>("decoder")
-        .expect("decoder is a required argument")
-        .as_ref()
-    {
-        "ffmpeg" => RefDecoder::Ffmpeg,
-        "flac" => RefDecoder::Flac,
-        "mpg123" => RefDecoder::Mpg123,
-        "oggdec" => RefDecoder::Oggdec,
-        _ => {
-            // This will never occur if the possible values of the argument are the same as the
-            // match arms above.
-            unreachable!()
-        }
+    let ref_kind = *matches.get_one::<RefKind>("decoder").expect("decoder has a default");
+
+    let (ref_decoder, ref_name) = match matches.get_one::<PathBuf>("ref-wav") {
+        Some(wav) => (RefDecoder::Wav(wav.clone()), REF_NAME_WAV),
+        None => (ref_kind.decoder(), ref_kind.name()),
     };
 
     let opts = TestOptions {
+        dump: matches.get_one::<PathBuf>("dump").cloned(),
+        tolerance: *matches.get_one::<f32>("tolerance").expect("tolerance has a default"),
         ref_decoder,
         is_per_sample: matches.get_flag("samples"),
         is_quiet: matches.get_flag("quiet"),
@@ -454,6 +390,22 @@ fn main() {
         gapless: !matches.get_flag("no-gapless"),
         ..Default::default()
     };
+
+    if matches.get_flag("report") {
+        report::run_report(path, &opts, ref_name);
+        return;
+    }
+
+    if let Some(&time) = matches.get_one::<f64>("seek") {
+        let dump = opts.dump.as_ref().expect("dump is required by seek");
+
+        if let Err(err) = run_seek_dump(path, time, dump, opts.gapless) {
+            eprintln!("Seek test interrupted by error: {err}");
+            std::process::exit(2);
+        }
+
+        return;
+    }
 
     let mut res: TestResult = Default::default();
 

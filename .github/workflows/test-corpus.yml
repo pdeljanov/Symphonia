@@ -1,0 +1,44 @@
+name: Test Corpus
+
+on:
+  push:
+    branches:
+      - master
+      - main
+      - "rel-*"
+      - "dev-*"
+    paths:
+      - "symphonia-**"
+      - "symphonia/**"
+      - "test-corpus/**"
+      - "justfile"
+      - ".github/workflows/test-corpus.yml"
+  pull_request:
+    paths:
+      - "symphonia-**"
+      - "symphonia/**"
+      - "test-corpus/**"
+      - "justfile"
+      - ".github/workflows/test-corpus.yml"
+
+jobs:
+  formats:
+    name: FORMATS.md is up to date
+    runs-on: ubuntu-26.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Toolchain
+        run: rustup install stable && rustup default stable
+
+      - uses: extractions/setup-just@v2
+
+      - name: Cache reference decoders
+        uses: actions/cache@v4
+        with:
+          path: test-corpus/tools/bin
+          key: corpus-tools-${{ hashFiles('test-corpus/tools.lock', 'test-corpus/tools.sh') }}
+
+      - name: Verify FORMATS.md
+        run: just corpus-verify

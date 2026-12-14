@@ -33,7 +33,24 @@ symphonia-check --no-gapless /path/to/file
 
 # Any of the above commands, using a specific reference decoder (--ref <decoder>).
 symphonia-check --ref flac /path/to/flac/file
+
+# Compare against a pre-decoded WAVE file instead of a decoder (--ref-wav).
+symphonia-check --ref-wav /path/to/reference.wav /path/to/file
+
+# Change the absolute maximum allowed sample difference (--tolerance).
+symphonia-check --tolerance 0.0001 /path/to/file
+
+# Write the decoded audio as interleaved f32le samples (--dump), optionally after seeking (--seek).
+symphonia-check --dump /path/to/out.f32 /path/to/file
+symphonia-check --seek 12.5 --dump /path/to/out.f32 /path/to/file
+
+# Print one JSON object with the stream parameters, the comparison, decode speed, and seeks.
+symphonia-check --report /path/to/file
 ```
+
+### Report
+
+`--report` prints a single JSON object. `outcome` is `compared`, `unsupported`, or `error`. A compared file has the number of failed samples, the largest sample difference, and the signal to noise ratio (`"inf"` when the output is identical) against the reference. The best of several timed decodes is in `decode_seconds`, and `seeks` has the signal to noise ratio of the audio decoded after seeking to 25%, 50%, and 90% of the stream, against the matching part of a full reference decode.
 
 ### Interpreting Results
 

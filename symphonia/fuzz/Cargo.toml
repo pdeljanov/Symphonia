@@ -112,3 +112,57 @@ name = "demux_caf"
 path = "fuzz_targets/demux_caf.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "fmtdec_wav"
+path = "fuzz_targets/fmtdec_wav.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fmtdec_adts"
+path = "fuzz_targets/fmtdec_adts.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fmtdec_mpa"
+path = "fuzz_targets/fmtdec_mpa.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fmtdec_ogg"
+path = "fuzz_targets/fmtdec_ogg.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fmtdec_mkv"
+path = "fuzz_targets/fmtdec_mkv.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fmtdec_isomp4"
+path = "fuzz_targets/fmtdec_isomp4.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fmtdec_caf"
+path = "fuzz_targets/fmtdec_caf.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fmtdec_aiff"
+path = "fuzz_targets/fmtdec_aiff.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fmtdec_flac"
+path = "fuzz_targets/fmtdec_flac.rs"
+test = false
+doc = false
