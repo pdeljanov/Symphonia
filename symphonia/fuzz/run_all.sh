@@ -20,6 +20,15 @@ TARGETS=(
     "demux_wav"
     "demux_aiff"
     "demux_caf"
+    "fmtdec_wav"
+    "fmtdec_adts"
+    "fmtdec_mpa"
+    "fmtdec_ogg"
+    "fmtdec_mkv"
+    "fmtdec_isomp4"
+    "fmtdec_caf"
+    "fmtdec_aiff"
+    "fmtdec_flac"
 )
 
 echo "Running each fuzzer for $DURATION seconds..."

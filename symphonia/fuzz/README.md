@@ -32,6 +32,12 @@ These targets instantiate a specific `FormatReader` directly, bypassing probing.
 * **`demux_aiff`**: AIFF
 * **`demux_caf`**: CAF
 
+### Format + Decoder Fuzzers (`fmtdec_*`)
+
+These targets instantiate one `FormatReader` directly and decode every packet it produces with the decoder that the registry selects for the track parameters, so the container and the codec are exercised together with realistic parameters. There is one for each of: `wav`, `adts`, `mpa`, `ogg`, `mkv`, `isomp4`, `caf`, `aiff`, `flac`.
+
+Targets take `&[u8]` (not `Vec<u8>`, whose `Arbitrary` decoding destroys the structure of seed files), so real files work as seeds.
+
 ## How to Run
 
 From the `symphonia/fuzz` directory:
