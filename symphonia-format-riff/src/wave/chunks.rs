@@ -97,9 +97,9 @@ impl WaveFormatChunk {
 
         // Block align is redundant for this format, but ideally it should be set correctly. Log if
         // it's incorrect.
-        let expected_block_align = num_channels * (bits_per_sample / 8);
+        let expected_block_align = u32::from(num_channels) * u32::from(bits_per_sample / 8);
 
-        if block_align != expected_block_align {
+        if u32::from(block_align) != expected_block_align {
             info!("fmt_pcm expected block align of {}, got {}", expected_block_align, block_align);
         }
 
@@ -734,6 +734,29 @@ fn test_map_wave_channel_count() {
     for i in 27..u16::MAX {
         assert!(map_wave_channel_count(i).is_err());
     }
+}
+
+#[test]
+fn test_pcm_fmt_num_channels_overflow() {
+    use std::io::Cursor;
+
+    use symphonia_core::io::MediaSourceStream;
+
+    // WAVE_FORMAT_PCM fmt chunk with 0xFFFF channels at 16 bits per sample. The expected block
+    // align (131070) does not fit in a u16 and must not overflow before the channel count is
+    // validated.
+    let fmt = [
+        0x01, 0x00, // format: PCM
+        0xff, 0xff, // channels: 65535
+        0x44, 0xac, 0x00, 0x00, // sample rate: 44100
+        0x00, 0x00, 0x00, 0x00, // average bytes per second
+        0x00, 0x00, // block align
+        0x10, 0x00, // bits per sample: 16
+    ];
+    let mut source =
+        MediaSourceStream::new(Box::new(Cursor::new(fmt.to_vec())), Default::default());
+    let result = WaveFormatChunk::parse(&mut source, *b"fmt ", fmt.len() as u32);
+    assert!(result.is_err());
 }
 
 /// Map a channel count to a set of Ambisonic B-format components.
