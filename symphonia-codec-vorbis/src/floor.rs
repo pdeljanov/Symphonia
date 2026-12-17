@@ -515,10 +515,12 @@ impl Floor1 {
         let rangebits = bs.read_bits_leq32(4)?;
 
         let mut floor1_x_list = Vec::new();
-        let mut floor1_x_list_unique = HashSet::new();
 
+        // The first two x_list entries are implicit, so partition values must not repeat them.
         floor1_x_list.push(0);
         floor1_x_list.push(1 << rangebits);
+
+        let mut floor1_x_list_unique: HashSet<u32> = floor1_x_list.iter().copied().collect();
 
         for &class_idx in &floor1_partition_class_list[..floor1_partitions] {
             let class = &floor1_classes[class_idx as usize];
@@ -821,5 +823,39 @@ fn render_line(x0: u32, y0: i32, x1: u32, y1: i32, n: usize, v: &mut [f32]) {
         };
 
         *v = FLOOR1_INVERSE_DB_TABLE[y as usize];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BitReaderRtl, Floor1};
+
+    fn pack_bits(fields: &[(u32, u32)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut bit_pos = 0;
+
+        for &(value, bits) in fields {
+            for i in 0..bits {
+                if bit_pos % 8 == 0 {
+                    bytes.push(0);
+                }
+                if (value >> i) & 1 == 1 {
+                    bytes[bit_pos / 8] |= 1 << (bit_pos % 8);
+                }
+                bit_pos += 1;
+            }
+        }
+
+        bytes
+    }
+
+    #[test]
+    fn test_floor1_x_list_duplicate_of_initial_values() {
+        // 1 partition, class 0 with 1 dimension, no subclasses and an unused subbook, multiplier
+        // 1, rangebits 8, and a single x value of 0 that repeats the implicit first x_list entry.
+        let data = pack_bits(&[(1, 5), (0, 4), (0, 3), (0, 2), (0, 8), (0, 2), (8, 4), (0, 8)]);
+        let mut bs = BitReaderRtl::new(&data);
+
+        assert!(Floor1::read_setup(&mut bs, 0).is_err());
     }
 }
