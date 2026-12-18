@@ -5,9 +5,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use symphonia_core::errors::{Result, unsupported_error};
+use symphonia_core::errors::{Result, decode_error, unsupported_error};
 use symphonia_core::io::ReadBytes;
-use symphonia_core::util::clamp::clamp_i16;
 
 use crate::common::{Nibble, from_i16_shift, u16_to_i32};
 
@@ -88,13 +87,15 @@ impl AdpcmMsBlockStatus {
 
     fn expand_nibble(&mut self, byte: u8, nibble: Nibble) -> i32 {
         let nibble = nibble.get_nibble(byte);
-        let signed_nibble = signed_nibble(nibble) as i32;
-        let predictor = ((self.sample1 * self.coeff1) + (self.sample2 * self.coeff2)) / 256
-            + signed_nibble * self.delta;
+        let signed_nibble = i64::from(signed_nibble(nibble));
+        let predictor = ((i64::from(self.sample1) * i64::from(self.coeff1))
+            + (i64::from(self.sample2) * i64::from(self.coeff2)))
+            / 256
+            + signed_nibble * i64::from(self.delta);
         self.sample2 = self.sample1;
-        self.sample1 = clamp_i16(predictor) as i32;
-        self.delta = (MS_ADAPTATION_TABLE[nibble as usize] * self.delta) / 256;
-        self.delta = self.delta.max(DELTA_MIN);
+        self.sample1 = predictor.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i32;
+        let delta = (i64::from(MS_ADAPTATION_TABLE[nibble as usize]) * i64::from(self.delta)) / 256;
+        self.delta = delta.clamp(i64::from(DELTA_MIN), i64::from(i32::MAX)) as i32;
         from_i16_shift!(self.sample1)
     }
 }
@@ -104,6 +105,9 @@ pub(crate) fn decode_mono<B: ReadBytes>(
     buffer: &mut [i32],
     frames_per_block: usize,
 ) -> Result<()> {
+    if frames_per_block < 2 || frames_per_block % 2 != 0 || buffer.len() < frames_per_block {
+        return decode_error("adpcm (ms): invalid frames_per_block");
+    }
     let mut status = AdpcmMsBlockStatus::read_mono_preamble(stream)?;
     buffer[0] = from_i16_shift!(status.sample2);
     buffer[1] = from_i16_shift!(status.sample1);
@@ -121,6 +125,12 @@ pub(crate) fn decode_stereo<B: ReadBytes>(
     buffers: [&mut [i32]; 2],
     frames_per_block: usize,
 ) -> Result<()> {
+    if frames_per_block < 2
+        || buffers[0].len() < frames_per_block
+        || buffers[1].len() < frames_per_block
+    {
+        return decode_error("adpcm (ms): invalid frames_per_block");
+    }
     let (mut left_status, mut right_status) = AdpcmMsBlockStatus::read_stereo_preamble(stream)?;
     buffers[0][0] = from_i16_shift!(left_status.sample2);
     buffers[0][1] = from_i16_shift!(left_status.sample1);

@@ -28,6 +28,9 @@ pub(crate) fn decode_mono<B: ReadBytes>(
     buffer: &mut [i32],
     frames_per_block: usize,
 ) -> Result<()> {
+    if frames_per_block == 0 || (frames_per_block - 1) % 2 != 0 || buffer.len() < frames_per_block {
+        return decode_error("adpcm (ima): invalid frames_per_block");
+    }
     let data_bytes_per_channel = (frames_per_block - 1) / 2;
     let mut status = read_preamble(stream)?;
     buffer[0] = from_i16_shift!(status.predictor);
@@ -44,7 +47,11 @@ pub(crate) fn decode_stereo<B: ReadBytes>(
     buffers: [&mut [i32]; 2],
     frames_per_block: usize,
 ) -> Result<()> {
-    if frames_per_block == 0 || (frames_per_block - 1) % 8 != 0 {
+    if frames_per_block == 0
+        || (frames_per_block - 1) % 8 != 0
+        || buffers[0].len() < frames_per_block
+        || buffers[1].len() < frames_per_block
+    {
         return decode_error("adpcm (ima): frames_per_block - 1 must be a multiple of 8");
     }
     let data_bytes_per_channel = frames_per_block - 1;

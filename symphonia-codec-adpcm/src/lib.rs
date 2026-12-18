@@ -80,13 +80,20 @@ impl AdpcmDecoder {
             return unsupported_error("adpcm: invalid codec");
         }
 
-        let frames = match params.max_frames_per_packet {
-            Some(frames) => frames as usize,
+        let frames = match params.max_frames_per_packet.and_then(|v| usize::try_from(v).ok()) {
+            Some(frames) => frames,
             _ => return unsupported_error("adpcm: maximum frames per packet is required"),
         };
 
-        if params.frames_per_block.is_none_or(|v| v == 0) {
-            return unsupported_error("adpcm: valid frames per block is required");
+        let frames_per_block = match params.frames_per_block.and_then(|v| usize::try_from(v).ok()) {
+            Some(v) if v > 0 => v,
+            _ => return unsupported_error("adpcm: valid frames per block is required"),
+        };
+
+        if frames < frames_per_block {
+            return unsupported_error(
+                "adpcm: maximum frames per packet must be at least frames per block",
+            );
         }
 
         let rate = match params.sample_rate {
@@ -95,8 +102,8 @@ impl AdpcmDecoder {
         };
 
         let spec = if let Some(channels) = &params.channels {
-            if channels.count() > 2 {
-                return unsupported_error("adpcm: up to two channels are supported");
+            if channels.count() == 0 || channels.count() > 2 {
+                return unsupported_error("adpcm: 1 or 2 channels are supported");
             }
 
             AudioSpec::new(rate, channels.clone())
@@ -105,10 +112,28 @@ impl AdpcmDecoder {
             return unsupported_error("adpcm: channels or channel_layout is required");
         };
 
+        let channel_count = spec.channels().count();
         let inner_decoder = match params.codec {
-            CODEC_ID_ADPCM_MS => InnerDecoder::AdpcmMs,
-            CODEC_ID_ADPCM_IMA_WAV => InnerDecoder::AdpcmIma,
-            CODEC_ID_ADPCM_IMA_QT => InnerDecoder::AdpcmImaQT,
+            CODEC_ID_ADPCM_MS => {
+                if frames_per_block < 2 || (channel_count == 1 && frames_per_block % 2 != 0) {
+                    return unsupported_error("adpcm (ms): invalid frames per block");
+                }
+                InnerDecoder::AdpcmMs
+            }
+            CODEC_ID_ADPCM_IMA_WAV => {
+                if (channel_count == 1 && (frames_per_block - 1) % 2 != 0)
+                    || (channel_count == 2 && (frames_per_block - 1) % 8 != 0)
+                {
+                    return unsupported_error("adpcm (ima): invalid frames per block");
+                }
+                InnerDecoder::AdpcmIma
+            }
+            CODEC_ID_ADPCM_IMA_QT => {
+                if frames_per_block != 64 {
+                    return unsupported_error("adpcm (ima qt): frames per block must be 64");
+                }
+                InnerDecoder::AdpcmImaQT
+            }
             _ => return unsupported_error("adpcm: codec is unsupported"),
         };
 
@@ -122,15 +147,27 @@ impl AdpcmDecoder {
     fn decode_inner(&mut self, packet: &PacketRef<'_>) -> Result<()> {
         let mut stream = packet.as_buf_reader();
 
-        let frames_per_block = match self.params.frames_per_block {
-            Some(v) => v as usize,
-            None => return decode_error("adpcm: missing frames_per_block"),
+        let frames_per_block = match self.params.frames_per_block.and_then(|v| usize::try_from(v).ok())
+        {
+            Some(v) if v > 0 => v,
+            _ => return decode_error("adpcm: invalid frames_per_block"),
         };
 
-        let block_count = packet.block_dur().get() as usize / frames_per_block;
+        let Ok(block_dur) = usize::try_from(packet.block_dur().get()) else {
+            return decode_error("adpcm: packet duration overflow");
+        };
+
+        let block_count = block_dur / frames_per_block;
+        let Some(total_frames) = block_count.checked_mul(frames_per_block) else {
+            return decode_error("adpcm: decoded frame count overflow");
+        };
+
+        if total_frames > self.buf.capacity() {
+            return decode_error("adpcm: packet exceeds maximum frames per packet");
+        }
 
         self.buf.clear();
-        self.buf.render_uninit(Some(block_count * frames_per_block));
+        self.buf.render_uninit(Some(total_frames));
 
         let channel_count = self.buf.spec().channels().count();
         match channel_count {
@@ -222,5 +259,75 @@ impl RegisterableAudioDecoder for AdpcmDecoder {
             support_audio_codec!(CODEC_ID_ADPCM_IMA_WAV, "adpcm_ima_wav", "ADPCM IMA WAV"),
             support_audio_codec!(CODEC_ID_ADPCM_IMA_QT, "adpcm_ima_qt", "ADPCM IMA QT"),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use symphonia_core::audio::layouts;
+    use symphonia_core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
+    use symphonia_core::packet::Packet;
+    use symphonia_core::units::{Duration, Timestamp};
+
+    use super::*;
+
+    fn mono_params(
+        codec: AudioCodecId,
+        frames_per_block: u64,
+        max_frames_per_packet: u64,
+    ) -> AudioCodecParameters {
+        let mut params = AudioCodecParameters::new();
+        params
+            .for_codec(codec)
+            .with_sample_rate(44100)
+            .with_channels(layouts::CHANNEL_LAYOUT_MONO)
+            .with_frames_per_block(frames_per_block)
+            .with_max_frames_per_packet(max_frames_per_packet);
+        params
+    }
+
+    #[test]
+    fn test_adpcm_rejects_short_frames_per_block() {
+        let opts = AudioDecoderOptions::default();
+
+        assert!(AdpcmDecoder::try_new(&mono_params(CODEC_ID_ADPCM_MS, 1, 16), &opts).is_err());
+        assert!(AdpcmDecoder::try_new(&mono_params(CODEC_ID_ADPCM_MS, 3, 16), &opts).is_err());
+        assert!(
+            AdpcmDecoder::try_new(&mono_params(CODEC_ID_ADPCM_IMA_QT, 32, 64), &opts).is_err()
+        );
+        assert!(
+            AdpcmDecoder::try_new(&mono_params(CODEC_ID_ADPCM_IMA_QT, 128, 128), &opts).is_err()
+        );
+        assert!(
+            AdpcmDecoder::try_new(&mono_params(CODEC_ID_ADPCM_IMA_WAV, 2, 16), &opts).is_err()
+        );
+        assert!(
+            AdpcmDecoder::try_new(&mono_params(CODEC_ID_ADPCM_MS, 16, 8), &opts).is_err()
+        );
+    }
+
+    #[test]
+    fn test_adpcm_rejects_oversized_packet_duration() {
+        let opts = AudioDecoderOptions::default();
+        let params = mono_params(CODEC_ID_ADPCM_MS, 4, 4);
+        let mut dec = AdpcmDecoder::try_new(&params, &opts).expect("valid params");
+
+        let pkt =
+            Packet::new(0, Timestamp::new(0), Duration::new(16), vec![0u8; 64].into_boxed_slice());
+        assert!(dec.decode_ref(&pkt.as_packet_ref()).is_err());
+    }
+
+    #[test]
+    fn test_adpcm_ms_delta_saturation_no_overflow() {
+        let opts = AudioDecoderOptions::default();
+        let params = mono_params(CODEC_ID_ADPCM_MS, 64, 64);
+        let mut dec = AdpcmDecoder::try_new(&params, &opts).expect("valid params");
+
+        // 7-byte MS ADPCM mono preamble with large initial delta (0x7fff), followed by repeated
+        // 0x88 nibbles (-8 -> adaptation factor 768/256 = 3x per nibble).
+        let mut data = vec![0u8, 0xff, 0x7f, 0, 0, 0, 0];
+        data.extend(std::iter::repeat_n(0x88u8, 31));
+        let pkt = Packet::new(0, Timestamp::new(0), Duration::new(64), data.into_boxed_slice());
+        assert!(dec.decode_ref(&pkt.as_packet_ref()).is_ok());
     }
 }
