@@ -113,7 +113,7 @@ impl PacketParser for OpusPacketParser {
             3 => match packet.get(1) {
                 Some(byte) => {
                     // TOC byte is followed by number of frames. See page 18 section 3.2.5 code 3
-                    let m = byte & 0b11111; // Note: it's actually called "M" in the rfc.
+                    let m = byte & 0b11_1111; // Note: it's actually called "M" in the rfc.
                     m as u64
                 }
                 None => {
@@ -185,6 +185,21 @@ impl Mapper for OpusMapper {
                 warn!("ogg (opus): invalid packet type");
                 Ok(MapResult::Unknown)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_3_uses_all_six_frame_count_bits() {
+        // RFC 6716 section 3.2.5. Configuration 16 has 120 samples per frame.
+        for count in [1, 31, 32, 40, 48] {
+            let packet = [0x83, count];
+            let (duration, _) = OpusPacketParser {}.parse_next_packet_dur(&packet);
+            assert_eq!(duration.get(), u64::from(count) * 120);
         }
     }
 }
