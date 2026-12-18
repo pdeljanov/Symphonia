@@ -509,7 +509,9 @@ impl PacketTable {
                     current_frame = current_frame
                         .checked_add(frames)
                         .ok_or(Error::Unsupported("track too long"))?;
-                    packet_offset += size; // TODO: This could overflow...
+                    packet_offset = packet_offset
+                        .checked_add(size)
+                        .ok_or(Error::DecodeError("caf: packet offset overflow"))?;
                 }
             }
             // Variable bytes per packet, constant number of frames
@@ -526,7 +528,9 @@ impl PacketTable {
                     current_frame = current_frame
                         .checked_add(frames)
                         .ok_or(Error::Unsupported("track too long"))?;
-                    packet_offset += size;
+                    packet_offset = packet_offset
+                        .checked_add(size)
+                        .ok_or(Error::DecodeError("caf: packet offset overflow"))?;
                 }
             }
             // Constant bytes per packet, variable number of frames
@@ -543,7 +547,9 @@ impl PacketTable {
                     current_frame = current_frame
                         .checked_add(frames)
                         .ok_or(Error::Unsupported("track too long"))?;
-                    packet_offset += size;
+                    packet_offset = packet_offset
+                        .checked_add(size)
+                        .ok_or(Error::DecodeError("caf: packet offset overflow"))?;
                 }
             }
             // Constant bit rate format
