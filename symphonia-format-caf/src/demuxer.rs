@@ -232,9 +232,13 @@ impl FormatReader for CafReader<'_> {
                 // frame per packet so the duration from start must be converted from frames to
                 // packets by dividing by frames-per-packet. This is lossless since we're aligned
                 // to a multiple of frames-per-packet in all cases.
-                let seek_pos = self.data_start_pos
-                    + u64::from(bytes_per_packet.get()) * dur_from_start.get()
-                        / if is_uncompressed { 1 } else { frames_per_packet };
+                let packet_offset = u128::from(bytes_per_packet.get())
+                    * u128::from(dur_from_start.get())
+                    / u128::from(if is_uncompressed { 1 } else { frames_per_packet });
+                let seek_pos = u64::try_from(packet_offset)
+                    .ok()
+                    .and_then(|offset| self.data_start_pos.checked_add(offset))
+                    .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
 
                 if self.reader.is_seekable() {
                     self.reader.seek(SeekFrom::Start(seek_pos))?;
@@ -279,7 +283,10 @@ impl FormatReader for CafReader<'_> {
                 let seek_packet_index = packet_after_ts.saturating_sub(1);
                 let seek_packet = &packets[seek_packet_index];
 
-                let seek_pos = self.data_start_pos + seek_packet.data_offset;
+                let seek_pos = self
+                    .data_start_pos
+                    .checked_add(seek_packet.data_offset)
+                    .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
 
                 if self.reader.is_seekable() {
                     self.reader.seek(SeekFrom::Start(seek_pos))?;
@@ -386,11 +393,16 @@ impl<'s> CafReader<'s> {
         desc: &AudioDescription,
         codec_params: &mut AudioCodecParameters,
     ) -> Result<()> {
+        let bits_per_coded_sample = u64::from(desc.bytes_per_packet)
+            .checked_mul(8)
+            .and_then(|bits| u32::try_from(bits / u64::from(desc.channels_per_frame)).ok())
+            .ok_or(Error::DecodeError("caf: bits per coded sample overflow"))?;
+
         codec_params
             .for_codec(desc.codec_id()?)
             .with_sample_rate(desc.sample_rate as u32)
             .with_bits_per_sample(desc.bits_per_channel)
-            .with_bits_per_coded_sample((desc.bytes_per_packet * 8) / desc.channels_per_frame);
+            .with_bits_per_coded_sample(bits_per_coded_sample);
 
         // TODO: Bits per sample and bits per coded sample are wrong for compressed.
 
@@ -479,10 +491,10 @@ impl<'s> CafReader<'s> {
                             ..
                         } = &self.packet_info
                         {
-                            num_frames = Some(
-                                (data_len / u64::from(bytes_per_packet.get()))
-                                    * u64::from(frames_per_packet.get()),
-                            );
+                            let frames = (data_len / u64::from(bytes_per_packet.get()))
+                                .checked_mul(u64::from(frames_per_packet.get()))
+                                .ok_or(Error::DecodeError("caf: frame count overflow"))?;
+                            num_frames = Some(frames);
                         }
                     }
                 }
@@ -582,5 +594,85 @@ impl<'s> CafReader<'s> {
         }
 
         Ok(track)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use symphonia_core::formats::FormatOptions;
+    use symphonia_core::io::MediaSourceStream;
+
+    use super::CafReader;
+
+    fn caf_header_desc(
+        bytes_per_packet: u32,
+        frames_per_packet: u32,
+        channels_per_frame: u32,
+        bits_per_channel: u32,
+    ) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"caff");
+        b.extend_from_slice(&1u16.to_be_bytes());
+        b.extend_from_slice(&0u16.to_be_bytes());
+        b.extend_from_slice(b"desc");
+        b.extend_from_slice(&32i64.to_be_bytes());
+        b.extend_from_slice(&44100.0f64.to_be_bytes());
+        b.extend_from_slice(b"lpcm");
+        b.extend_from_slice(&2u32.to_be_bytes());
+        b.extend_from_slice(&bytes_per_packet.to_be_bytes());
+        b.extend_from_slice(&frames_per_packet.to_be_bytes());
+        b.extend_from_slice(&channels_per_frame.to_be_bytes());
+        b.extend_from_slice(&bits_per_channel.to_be_bytes());
+        b
+    }
+
+    fn push_varint(out: &mut Vec<u8>, mut val: u64) {
+        let mut buf = [0u8; 10];
+        let mut n = 0;
+        loop {
+            let mut byte = (val & 0x7f) as u8;
+            if n > 0 {
+                byte |= 0x80;
+            }
+            buf[n] = byte;
+            n += 1;
+            val >>= 7;
+            if val == 0 {
+                break;
+            }
+        }
+        for i in (0..n).rev() {
+            out.push(buf[i]);
+        }
+    }
+
+    #[test]
+    fn test_caf_rejects_bits_per_coded_sample_overflow() {
+        let bytes = caf_header_desc(0x2000_0000, 1, 1, 16);
+        let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
+        assert!(CafReader::try_new(mss, FormatOptions::default()).is_err());
+    }
+
+    #[test]
+    fn test_caf_rejects_packet_table_offset_overflow() {
+        let mut pakt = Vec::new();
+        pakt.extend_from_slice(&4i64.to_be_bytes());
+        pakt.extend_from_slice(&4i64.to_be_bytes());
+        pakt.extend_from_slice(&0i32.to_be_bytes());
+        pakt.extend_from_slice(&0i32.to_be_bytes());
+        for _ in 0..4 {
+            push_varint(&mut pakt, 1u64 << 62);
+            push_varint(&mut pakt, 1);
+        }
+
+        let mut bytes = caf_header_desc(0, 0, 1, 16);
+        bytes.extend_from_slice(b"pakt");
+        bytes.extend_from_slice(&(pakt.len() as i64).to_be_bytes());
+        bytes.extend_from_slice(&pakt);
+
+        let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
+        assert!(CafReader::try_new(mss, FormatOptions::default()).is_err());
     }
 }
