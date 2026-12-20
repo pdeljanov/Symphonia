@@ -34,7 +34,7 @@ pub fn decode_unsynchronisation(buf: &mut [u8]) -> &mut [u8] {
     let mut dst = 0;
 
     // Decode the unsynchronisation scheme in-place.
-    while src < len - 1 {
+    while src + 1 < len {
         buf[dst] = buf[src];
         dst += 1;
         src += 1;
@@ -173,7 +173,7 @@ impl<B: ReadBytes + FiniteStream> ReadBytes for UnsyncStream<B> {
 
     fn ignore_bytes(&mut self, count: u64) -> io::Result<()> {
         for _ in 0..count {
-            self.inner.read_byte()?;
+            self.read_byte()?;
         }
         Ok(())
     }
@@ -186,8 +186,11 @@ impl<B: ReadBytes + FiniteStream> ReadBytes for UnsyncStream<B> {
 
 #[cfg(test)]
 mod tests {
-    use super::read_syncsafe_leq32;
-    use symphonia_core::io::BufReader;
+    use super::{UnsyncStream, decode_unsynchronisation, read_syncsafe_leq32};
+    use crate::id3v2::read_id3v2;
+    use symphonia_core::io::{BufReader, ReadBytes};
+    use symphonia_core::meta::well_known::METADATA_ID_ID3V2;
+    use symphonia_core::meta::{MetadataBuilder, MetadataInfo, StandardTag};
 
     #[test]
     fn verify_read_syncsafe_leq32() {
@@ -206,5 +209,80 @@ mod tests {
 
         let mut stream = BufReader::new(&[3, 4, 80, 1]);
         assert_eq!(0, read_syncsafe_leq32(&mut stream, 0).unwrap());
+    }
+
+    #[test]
+    fn verify_decode_unsynchronisation() {
+        let mut empty: [u8; 0] = [];
+        assert_eq!(&[] as &[u8], decode_unsynchronisation(&mut empty));
+
+        let mut single = [0xff];
+        assert_eq!(&[0xff], decode_unsynchronisation(&mut single));
+
+        let mut data = [0xff, 0x00, 0xab, 0xff, 0x00, 0x00, 0xff, 0x00];
+        assert_eq!(&[0xff, 0xab, 0xff, 0x00, 0xff], decode_unsynchronisation(&mut data));
+    }
+
+    #[test]
+    fn verify_unsync_stream_ignore_bytes() {
+        // Skipping across an embedded 0xff 0x00 pair consumes the unsynchronised byte too.
+        let mut stream = UnsyncStream::new(BufReader::new(&[0x11, 0xff, 0x00, 0x22, 0x33, 0x44]));
+        stream.ignore_bytes(3).unwrap();
+        assert_eq!(0x33, stream.read_byte().unwrap());
+        assert_eq!(0x44, stream.read_byte().unwrap());
+
+        // Skipping to a byte ending in 0xff updates state so a following 0x00 is dropped.
+        let mut stream = UnsyncStream::new(BufReader::new(&[0x11, 0xff, 0x00, 0x55]));
+        stream.ignore_bytes(2).unwrap();
+        assert_eq!(0x55, stream.read_byte().unwrap());
+
+        // Skipping immediately after reading 0xff drops its unsync 0x00 and updates state.
+        let mut stream = UnsyncStream::new(BufReader::new(&[0xff, 0x00, 0xaa, 0x00]));
+        assert_eq!(0xff, stream.read_byte().unwrap());
+        stream.ignore_bytes(1).unwrap();
+        assert_eq!(0x00, stream.read_byte().unwrap());
+    }
+
+    #[test]
+    fn verify_id3v2p3_unsync_skips_compressed_frame() {
+        // ID3v2.3 tag body (unsynchronised):
+        // 1. Compressed PRIV frame: size 7 (4-byte decompressed size + 3-byte payload [0x78, 0xff, 0x9c]).
+        //    Unsynchronisation inserts 0x00 after 0xff -> 4 raw payload bytes.
+        // 2. TIT2 frame: size 6, ISO-8859-1 "Hello".
+        let mut body = Vec::new();
+        body.extend_from_slice(b"PRIV");
+        body.extend_from_slice(&7u32.to_be_bytes());
+        body.extend_from_slice(&0x0080u16.to_be_bytes());
+        body.extend_from_slice(&3u32.to_be_bytes());
+        body.extend_from_slice(&[0x78, 0xff, 0x00, 0x9c]);
+        body.extend_from_slice(b"TIT2");
+        body.extend_from_slice(&6u32.to_be_bytes());
+        body.extend_from_slice(&0x0000u16.to_be_bytes());
+        body.push(0x00);
+        body.extend_from_slice(b"Hello");
+
+        let mut tag = Vec::new();
+        tag.extend_from_slice(b"ID3");
+        tag.extend_from_slice(&[3, 0, 0x80]); // v2.3.0, unsynchronisation flag
+        let len = body.len() as u32;
+        tag.extend_from_slice(&[
+            ((len >> 21) & 0x7f) as u8,
+            ((len >> 14) & 0x7f) as u8,
+            ((len >> 7) & 0x7f) as u8,
+            (len & 0x7f) as u8,
+        ]);
+        tag.extend_from_slice(&body);
+
+        let info =
+            MetadataInfo { metadata: METADATA_ID_ID3V2, short_name: "id3v2", long_name: "ID3v2" };
+        let mut builder = MetadataBuilder::new(info);
+        let mut side_data = Vec::new();
+        read_id3v2(&mut BufReader::new(&tag), &mut builder, &mut side_data).unwrap();
+
+        let rev = builder.build();
+        let has_title = rev.media.tags.iter().any(
+            |t| matches!(&t.std, Some(StandardTag::TrackTitle(title)) if title.as_str() == "Hello"),
+        );
+        assert!(has_title);
     }
 }
