@@ -513,10 +513,10 @@ fn read_setup(reader: &mut BufReader<'_>, ident: &IdentHeader) -> Result<Setup> 
     read_time_domain_transforms(&mut bs)?;
 
     // Read floors.
-    let floors = read_floors(&mut bs, ident.bs0_exp, ident.bs1_exp, codebooks.len() as u8)?;
+    let floors = read_floors(&mut bs, ident.bs0_exp, ident.bs1_exp, codebooks.len())?;
 
     // Read residues.
-    let residues = read_residues(&mut bs, codebooks.len() as u8)?;
+    let residues = read_residues(&mut bs, codebooks.len())?;
 
     // Read channel mappings.
     let mappings =
@@ -561,7 +561,7 @@ fn read_floors(
     bs: &mut BitReaderRtl<'_>,
     bs0_exp: u8,
     bs1_exp: u8,
-    max_codebook: u8,
+    max_codebook: usize,
 ) -> Result<Vec<Box<dyn Floor>>> {
     let count = bs.read_bits_leq32(6)? + 1;
     (0..count).map(|_| read_floor(bs, bs0_exp, bs1_exp, max_codebook)).collect()
@@ -571,7 +571,7 @@ fn read_floor(
     bs: &mut BitReaderRtl<'_>,
     bs0_exp: u8,
     bs1_exp: u8,
-    max_codebook: u8,
+    max_codebook: usize,
 ) -> Result<Box<dyn Floor>> {
     let floor_type = bs.read_bits_leq32(16)?;
 
@@ -582,12 +582,12 @@ fn read_floor(
     }
 }
 
-fn read_residues(bs: &mut BitReaderRtl<'_>, max_codebook: u8) -> Result<Vec<Residue>> {
+fn read_residues(bs: &mut BitReaderRtl<'_>, max_codebook: usize) -> Result<Vec<Residue>> {
     let count = bs.read_bits_leq32(6)? + 1;
     (0..count).map(|_| read_residue(bs, max_codebook)).collect()
 }
 
-fn read_residue(bs: &mut BitReaderRtl<'_>, max_codebook: u8) -> Result<Residue> {
+fn read_residue(bs: &mut BitReaderRtl<'_>, max_codebook: usize) -> Result<Residue> {
     let residue_type = bs.read_bits_leq32(16)? as u16;
 
     match residue_type {
