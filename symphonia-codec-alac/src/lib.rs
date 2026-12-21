@@ -53,6 +53,10 @@ const ALAC_ELEM_TAG_END: u32 = 7;
 
 /// Given the current ALAC channel layout, this function will return a mappings of an ALAC
 /// channel number (the index into the array) to a Symphonia `AudioBuffer` channel index.
+///
+/// The ALAC channel order is the order of the channels of the Apple channel layout tag (see
+/// `ALACAudioTypes.h`), e.g., C L R Ls Rs Cs LFE for 6.1 and C Lc Rc L R Ls Rs LFE for 7.1. The
+/// `AudioBuffer` order is the order of the bits of the channel positions.
 fn map_channels(channels: &Channels) -> [u8; 8] {
     match *channels {
         layouts::CHANNEL_LAYOUT_MONO => [0, 0, 0, 0, 0, 0, 0, 0],
@@ -61,8 +65,8 @@ fn map_channels(channels: &Channels) -> [u8; 8] {
         layouts::CHANNEL_LAYOUT_MPEG_4P0_B => [2, 0, 1, 3, 0, 0, 0, 0],
         layouts::CHANNEL_LAYOUT_MPEG_5P0_D => [2, 0, 1, 3, 4, 0, 0, 0],
         layouts::CHANNEL_LAYOUT_MPEG_5P1_D => [2, 0, 1, 4, 5, 3, 0, 0],
-        layouts::CHANNEL_LAYOUT_AAC_6P1 => [2, 0, 1, 5, 6, 4, 3, 0],
-        layouts::CHANNEL_LAYOUT_MPEG_7P1_B => [2, 4, 5, 0, 1, 6, 7, 3],
+        layouts::CHANNEL_LAYOUT_AAC_6P1 => [2, 0, 1, 4, 5, 6, 3, 0],
+        layouts::CHANNEL_LAYOUT_MPEG_7P1_B => [2, 6, 7, 0, 1, 4, 5, 3],
         _ => unreachable!(),
     }
 }
@@ -668,5 +672,76 @@ fn decorrelate_mid_side(out0: &mut [i32], out1: &mut [i32], weight: i32, shift: 
     for (s0, s1) in out0.iter_mut().zip(out1.iter_mut()) {
         *s0 = *s0 + *s1 - ((*s1 * weight) >> shift);
         *s1 = *s0 - *s1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use symphonia_core::audio::Position as P;
+
+    /// Verify the map of a layout against the channel order of its Apple channel layout tag.
+    fn check(layout: Channels, apple_order: &[P]) {
+        let Channels::Positioned(set) = layout
+        else {
+            panic!("not a positioned layout")
+        };
+        assert_eq!(apple_order.len(), set.bits().count_ones() as usize);
+
+        let map = map_channels(&layout);
+
+        for (i, pos) in apple_order.iter().enumerate() {
+            assert!(set.contains(*pos));
+            // The buffer index is the rank of the position within the layout.
+            let idx = (set.bits() & (pos.bits() - 1)).count_ones() as u8;
+            assert_eq!(map[i], idx, "alac channel {i} ({pos:?})");
+        }
+    }
+
+    #[test]
+    fn verify_channel_maps() {
+        check(layouts::CHANNEL_LAYOUT_MONO, &[P::FRONT_CENTER]);
+        check(layouts::CHANNEL_LAYOUT_STEREO, &[P::FRONT_LEFT, P::FRONT_RIGHT]);
+        check(
+            layouts::CHANNEL_LAYOUT_MPEG_3P0_B,
+            &[P::FRONT_CENTER, P::FRONT_LEFT, P::FRONT_RIGHT],
+        );
+        check(
+            layouts::CHANNEL_LAYOUT_MPEG_4P0_B,
+            &[P::FRONT_CENTER, P::FRONT_LEFT, P::FRONT_RIGHT, P::REAR_CENTER],
+        );
+        check(
+            layouts::CHANNEL_LAYOUT_MPEG_5P0_D,
+            &[P::FRONT_CENTER, P::FRONT_LEFT, P::FRONT_RIGHT, P::REAR_LEFT, P::REAR_RIGHT],
+        );
+        check(
+            layouts::CHANNEL_LAYOUT_MPEG_5P1_D,
+            &[P::FRONT_CENTER, P::FRONT_LEFT, P::FRONT_RIGHT, P::REAR_LEFT, P::REAR_RIGHT, P::LFE1],
+        );
+        check(
+            layouts::CHANNEL_LAYOUT_AAC_6P1,
+            &[
+                P::FRONT_CENTER,
+                P::FRONT_LEFT,
+                P::FRONT_RIGHT,
+                P::REAR_LEFT,
+                P::REAR_RIGHT,
+                P::REAR_CENTER,
+                P::LFE1,
+            ],
+        );
+        check(
+            layouts::CHANNEL_LAYOUT_MPEG_7P1_B,
+            &[
+                P::FRONT_CENTER,
+                P::FRONT_LEFT_CENTER,
+                P::FRONT_RIGHT_CENTER,
+                P::FRONT_LEFT,
+                P::FRONT_RIGHT,
+                P::REAR_LEFT,
+                P::REAR_RIGHT,
+                P::LFE1,
+            ],
+        );
     }
 }
