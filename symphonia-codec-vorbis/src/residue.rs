@@ -186,7 +186,7 @@ impl Residue {
                     let ch1 = iter.next().expect("residue_channels.count() == 2");
 
                     // Get references to the channels.
-                    let (a, b) = channels.split_at_mut(ch0).1.split_at_mut(ch1);
+                    let (a, b) = channels.split_at_mut(ch0).1.split_at_mut(ch1 - ch0);
 
                     (&mut a[0], &mut b[0])
                 };
@@ -541,4 +541,46 @@ fn read_residue_partition_format1(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_type_2_residue(type2_buf: Vec<f32>) -> Residue {
+        Residue {
+            setup: ResidueSetup {
+                residue_type: 2,
+                residue_begin: 0,
+                residue_end: 0,
+                residue_partition_size: 0,
+                residue_classifications: 0,
+                residue_classbook: 0,
+                residue_vq_class: Vec::new(),
+                residue_max_pass: 0,
+            },
+            part_classes: Vec::new(),
+            type2_buf,
+        }
+    }
+
+    #[test]
+    fn verify_deinterleave_2_channel_pair_not_starting_at_zero() {
+        let mut residue = make_type_2_residue(vec![1.0, 2.0, 3.0, 4.0]);
+
+        let mut channels: Vec<_> = (0..4).map(|_| DspChannel::new(6, 7)).collect();
+
+        // The residue covers channels 1 and 3 of a 4 channel stream.
+        let mut residue_channels = BitSet256::default();
+        residue_channels.set(1);
+        residue_channels.set(3);
+
+        residue.deinterleave_2(&residue_channels, &mut channels);
+
+        assert_eq!(&channels[1].residue[..2], &[1.0, 3.0]);
+        assert_eq!(&channels[3].residue[..2], &[2.0, 4.0]);
+        // Other channels must be untouched.
+        assert!(channels[0].residue.iter().all(|&s| s == 0.0));
+        assert!(channels[2].residue.iter().all(|&s| s == 0.0));
+    }
 }
