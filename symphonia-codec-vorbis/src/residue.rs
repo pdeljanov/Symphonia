@@ -63,7 +63,7 @@ impl Residue {
     pub fn try_read(
         bs: &mut BitReaderRtl<'_>,
         residue_type: u16,
-        max_codebook: u8,
+        max_codebook: usize,
     ) -> Result<Self> {
         let setup = Self::read_setup(bs, residue_type, max_codebook)?;
 
@@ -73,7 +73,7 @@ impl Residue {
     fn read_setup(
         bs: &mut BitReaderRtl<'_>,
         residue_type: u16,
-        max_codebook: u8,
+        max_codebook: usize,
     ) -> Result<ResidueSetup> {
         let residue_begin = bs.read_bits_leq32(24)?;
         let residue_end = bs.read_bits_leq32(24)?;
@@ -81,7 +81,7 @@ impl Residue {
         let residue_classifications = bs.read_bits_leq32(6)? as u8 + 1;
         let residue_classbook = bs.read_bits_leq32(8)? as u8;
 
-        if residue_classbook >= max_codebook {
+        if usize::from(residue_classbook) >= max_codebook {
             return decode_error("vorbis: invalid codebook for residue classbook");
         }
 
@@ -114,9 +114,8 @@ impl Residue {
                     // Read the codebook number.
                     *book = bs.read_bits_leq32(8)? as u8;
 
-                    // The codebook number cannot be 0 or exceed the number of codebooks in this
-                    // stream.
-                    if *book == 0 || *book >= max_codebook {
+                    // The codebook number cannot exceed the number of codebooks in this stream.
+                    if usize::from(*book) >= max_codebook {
                         return decode_error("vorbis: invalid codebook for residue");
                     }
 
@@ -541,4 +540,67 @@ fn read_residue_partition_format1(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Packs values LSB-first into bytes, as in a Vorbis bitstream.
+    fn pack(fields: &[(u32, u32)]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut pos = 0;
+
+        for &(val, bits) in fields {
+            for i in 0..bits {
+                if pos % 8 == 0 {
+                    buf.push(0);
+                }
+                *buf.last_mut().unwrap() |= (((val >> i) & 1) as u8) << (pos % 8);
+                pos += 1;
+            }
+        }
+
+        buf
+    }
+
+    /// A residue setup with a single classification whose first pass uses `book`.
+    fn setup_bits(classbook: u32, book: u32) -> Vec<u8> {
+        pack(&[
+            (0, 24),        // begin
+            (0, 24),        // end
+            (0, 24),        // partition size - 1
+            (0, 6),         // classifications - 1
+            (classbook, 8), // classbook
+            (1, 3),         // pass 0 used (low bits)
+            (0, 1),         // no high bits
+            (book, 8),      // book for pass 0
+        ])
+    }
+
+    #[test]
+    fn verify_residue_book_zero_is_valid() {
+        // Codebook 0 is a valid codebook for a residue pass.
+        let buf = setup_bits(0, 0);
+        let mut bs = BitReaderRtl::new(&buf);
+
+        assert!(Residue::read_setup(&mut bs, 0, 1).is_ok());
+    }
+
+    #[test]
+    fn verify_residue_book_out_of_range_is_rejected() {
+        let buf = setup_bits(0, 1);
+        let mut bs = BitReaderRtl::new(&buf);
+
+        assert!(Residue::read_setup(&mut bs, 0, 1).is_err());
+    }
+
+    #[test]
+    fn verify_residue_supports_256_codebooks() {
+        // A stream may have up to 256 codebooks, so book 255 must be accepted.
+        let buf = setup_bits(255, 255);
+        let mut bs = BitReaderRtl::new(&buf);
+
+        assert!(Residue::read_setup(&mut bs, 0, 256).is_ok());
+    }
 }
