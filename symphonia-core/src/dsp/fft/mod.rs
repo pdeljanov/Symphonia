@@ -252,4 +252,23 @@ mod tests {
             assert!(check_complex(a, e, 0.000001));
         }
     }
+
+    #[test]
+    fn verify_fft_extreme_sizes() {
+        for n in [1, 2, super::MAX_SIZE] {
+            assert_eq!(Fft::new(n).size(), n);
+            assert_eq!(Ifft::new(n).size(), n);
+        }
+
+        // A size-1 FFT is the identity.
+        let mut x = [Complex { re: 3.0f32, im: -2.0 }];
+        Fft::new(1).fft_inplace(&mut x);
+        assert!(check_complex(x[0], Complex { re: 3.0, im: -2.0 }, 0.000001));
+
+        // The largest FFT of an impulse is flat.
+        let mut x = vec![Complex { re: 0.0f32, im: 0.0 }; super::MAX_SIZE];
+        x[0].re = 1.0;
+        Fft::new(super::MAX_SIZE).fft_inplace(&mut x);
+        assert!(x.iter().all(|&v| check_complex(v, Complex { re: 1.0, im: 0.0 }, 0.00001)));
+    }
 }
