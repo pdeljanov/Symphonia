@@ -123,8 +123,7 @@ impl VorbisDecoder {
         let imdct_short = Imdct::new((1 << ident.bs0_exp) >> 1);
         let imdct_long = Imdct::new((1 << ident.bs1_exp) >> 1);
 
-        // TODO: Should this be half the block size?
-        let duration = 1 << ident.bs1_exp;
+        let duration = max_packet_duration(ident.bs0_exp, ident.bs1_exp);
 
         let dsp =
             Dsp { windows, channels: dsp_channels, imdct_short, imdct_long, prev_block_flag: None };
@@ -479,6 +478,17 @@ fn read_ident_header<B: ReadBytes>(reader: &mut B) -> Result<IdentHeader> {
     Ok(IdentHeader { n_channels, sample_rate, bs0_exp, bs1_exp })
 }
 
+/// Gets the maximum number of audio frames a single packet can render.
+///
+/// Per section 1.3.2 of the Vorbis I specification, a packet renders the audio between the centers
+/// of the previous and the current windows: a quarter of the previous block size plus a quarter of
+/// the current block size. This is greatest when both blocks are long, giving half the long block
+/// size.
+fn max_packet_duration(bs0_exp: u8, bs1_exp: u8) -> usize {
+    let max_exp = bs0_exp.max(bs1_exp);
+    (1 << max_exp) / 2
+}
+
 struct Setup {
     codebooks: Vec<VorbisCodebook>,
     floors: Vec<Box<dyn Floor>>,
@@ -787,4 +797,28 @@ fn map_vorbis_channel(num_channels: u8, ch: usize) -> usize {
     };
 
     usize::from(mapped_ch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::max_packet_duration;
+
+    #[test]
+    fn verify_max_packet_duration() {
+        for bs0_exp in 6..=13u8 {
+            for bs1_exp in bs0_exp..=13u8 {
+                // The number of frames rendered by a packet is (prev_n + n) / 4 for every
+                // combination of block sizes.
+                let max_rendered = [bs0_exp, bs1_exp]
+                    .iter()
+                    .flat_map(|&prev| {
+                        [bs0_exp, bs1_exp].map(|cur| ((1usize << prev) + (1 << cur)) / 4)
+                    })
+                    .max()
+                    .unwrap();
+
+                assert_eq!(max_packet_duration(bs0_exp, bs1_exp), max_rendered);
+            }
+        }
+    }
 }
