@@ -322,12 +322,19 @@ impl Channels {
     /// # Panics
     ///
     /// Panics if `pos` contains more than one position.
+    ///
+    /// Returns `None` if `pos` is not a member of the set of positioned channels.
     pub fn get_canonical_index_for_positioned_channel(&self, pos: Position) -> Option<usize> {
         // The selected channel position mask must have exactly a single channel selected.
         assert!(pos.bits().count_ones() == 1, "more than one channel position specified");
 
         match self {
             Channels::Positioned(positions) => {
+                // The position must be a member of the set.
+                if !positions.contains(pos) {
+                    return None;
+                }
+
                 // A channel position mask containing all positions that trail the selected
                 // position.
                 let trailing = positions.bits() & (pos.bits() - 1);
@@ -1254,4 +1261,20 @@ pub mod layouts {
     /// * Rear right
     /// * Low-frequency effects
     pub const CHANNEL_LAYOUT_OGG_7P1: Channels = CHANNEL_LAYOUT_7P1;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Channels, Position};
+
+    #[test]
+    fn verify_canonical_index_for_positioned_channel() {
+        let ch =
+            Channels::Positioned(Position::FRONT_LEFT | Position::FRONT_RIGHT | Position::LFE1);
+
+        assert_eq!(ch.get_canonical_index_for_positioned_channel(Position::FRONT_LEFT), Some(0));
+        assert_eq!(ch.get_canonical_index_for_positioned_channel(Position::LFE1), Some(2));
+        // Not in the set: must not alias another channel.
+        assert_eq!(ch.get_canonical_index_for_positioned_channel(Position::FRONT_CENTER), None);
+    }
 }
