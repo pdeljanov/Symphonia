@@ -79,6 +79,13 @@ struct ElementChannel {
     lpc_coeffs: [i32; 32],
 }
 
+/// Runs a first-order prediction (a running sum) over `out` in-place.
+fn first_order_predict(out: &mut [i32], num_clip_bits: u32) {
+    for i in 1..out.len() {
+        out[i] = clip_msbs(out[i].wrapping_add(out[i - 1]), num_clip_bits);
+    }
+}
+
 impl ElementChannel {
     fn try_read<B: ReadBitsLtr>(
         bs: &mut B,
@@ -168,9 +175,8 @@ impl ElementChannel {
             return decode_error("alac: invalid mode");
         }
 
-        // An order of 0 indicates no prediction is done (the residuals are the samples).
         // If the output buffer is empty, there is nothing to predict.
-        if self.lpc_order == 0 || out.is_empty() {
+        if out.is_empty() {
             return Ok(());
         }
 
@@ -179,13 +185,27 @@ impl ElementChannel {
         // clipped.
         let num_clip_bits = 32 - self.bps;
 
-        // An order of 31, or a mode of 15, are special cases where the predictor runs twice. The
-        // first-pass uses a first-order prediction. The second pass is then the regular prediction
-        // using the coefficients from the bitstream.
-        if self.lpc_order == 31 || self.mode == 15 {
-            for i in 1..out.len() {
-                out[i] = clip_msbs(out[i].wrapping_add(out[i - 1]), num_clip_bits);
-            }
+        // A mode of 15 is a special case where the predictor runs twice. The first-pass uses a
+        // first-order prediction. The second pass is then the regular prediction using the order
+        // and coefficients from the bitstream.
+        //
+        // This is done regardless of the order. See `ALACDecoder::Decode` in the Apple reference
+        // decoder.
+        if self.mode == 15 {
+            first_order_predict(out, num_clip_bits);
+        }
+
+        // An order of 0 indicates no (further) prediction is done (the residuals are the samples).
+        if self.lpc_order == 0 {
+            return Ok(());
+        }
+
+        // An order of 31 is a special case where only a first-order prediction is run. The
+        // coefficients in the bitstream are not used. See `unpc_block` in the Apple reference
+        // decoder.
+        if self.lpc_order == 31 {
+            first_order_predict(out, num_clip_bits);
+            return Ok(());
         }
 
         let order = self.lpc_order as usize;
@@ -668,5 +688,57 @@ fn decorrelate_mid_side(out0: &mut [i32], out1: &mut [i32], weight: i32, shift: 
     for (s0, s1) in out0.iter_mut().zip(out1.iter_mut()) {
         *s0 = *s0 + *s1 - ((*s1 * weight) >> shift);
         *s1 = *s0 - *s1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn channel(mode: u32, lpc_order: u32, coeff0: i32) -> ElementChannel {
+        let mut lpc_coeffs = [0; 32];
+        lpc_coeffs[0] = coeff0;
+        ElementChannel {
+            bps: 16,
+            kb: 0,
+            mb: 0,
+            mode,
+            shift: 0,
+            pb_factor: 0,
+            lpc_order,
+            lpc_coeffs,
+        }
+    }
+
+    #[test]
+    fn verify_predict_order_31_is_first_order_only() {
+        // The coefficients must not be used for an order of 31.
+        let mut out = [1; 34];
+        channel(0, 31, 100).predict(&mut out).unwrap();
+        let expected: Vec<i32> = (1..=34).collect();
+        assert_eq!(&out[..], &expected[..]);
+    }
+
+    #[test]
+    fn verify_predict_mode_15_order_0_is_first_order_only() {
+        let mut out = [1, 1, 1, 1, 1];
+        channel(15, 0, 0).predict(&mut out).unwrap();
+        assert_eq!(out, [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn verify_predict_mode_15_runs_first_order_pass_before_lpc() {
+        // Mode 15 must be equivalent to a running sum followed by the regular prediction.
+        let residuals = [3, -1, 4, 1, -5, 9, 2, -6];
+
+        let mut expected = residuals;
+        for i in 1..expected.len() {
+            expected[i] += expected[i - 1];
+        }
+        channel(0, 1, 2).predict(&mut expected).unwrap();
+
+        let mut out = residuals;
+        channel(15, 1, 2).predict(&mut out).unwrap();
+        assert_eq!(out, expected);
     }
 }
