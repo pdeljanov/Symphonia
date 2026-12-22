@@ -387,7 +387,8 @@ impl EbmlElement<MkvSchema> for TrackElement {
         let mut default_decoded_field_duration = None;
         let mut track_timestamp_scale = None;
         let mut seek_pre_roll = None;
-        let mut flags = Default::default();
+        // FlagDefault defaults to 1 even when omitted (RFC 9559, section 5.1.4.1.5).
+        let mut flags = TrackFlags::DEFAULT;
 
         while let Some(child) = it.next_header()? {
             match child.element_type() {
@@ -465,9 +466,7 @@ impl EbmlElement<MkvSchema> for TrackElement {
                 }
                 MkvElement::FlagDefault => {
                     // Mandatory element. Schema-defined default is 1 (set).
-                    if it.read_u64_default(1)? == 1 {
-                        flags |= TrackFlags::DEFAULT;
-                    }
+                    flags.set(TrackFlags::DEFAULT, it.read_u64_default(1)? == 1);
                 }
                 MkvElement::FlagForced => {
                     // Mandatory element. Schema-defined default is 0 (unset).
@@ -2179,5 +2178,46 @@ impl EbmlElement<MkvSchema> for ChapterDisplayElement {
             lang_bcp47,
             country,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use symphonia_core::io::MediaSourceStream;
+
+    use super::{EbmlIterator, MkvSchema, Result, TrackFlags, TracksElement};
+
+    #[test]
+    fn verify_track_flag_default() -> Result<()> {
+        for (flag, expected) in [
+            (&[][..], TrackFlags::DEFAULT),
+            (&[0x88, 0x80], TrackFlags::DEFAULT),
+            (&[0x88, 0x81, 0], TrackFlags::empty()),
+            (&[0x88, 0x81, 1], TrackFlags::DEFAULT),
+        ] {
+            let len = flag.len() as u8;
+            #[rustfmt::skip]
+            let mut data = vec![
+                0x18, 0x53, 0x80, 0x67, 0x9e + len, // Segment
+                0x16, 0x54, 0xae, 0x6b, 0x99 + len, // Tracks
+                0xae, 0x97 + len, // TrackEntry
+                0xd7, 0x81, 1, // TrackNumber
+                0x73, 0xc5, 0x81, 1, // TrackUID
+                0x83, 0x81, 0x11, // TrackType (subtitle)
+                0x86, 0x8b, // CodecID
+            ];
+            data.extend_from_slice(b"S_TEXT/UTF8");
+            data.extend_from_slice(flag);
+
+            let source = MediaSourceStream::new(Box::new(Cursor::new(data)), Default::default());
+            let mut it = EbmlIterator::new(source, MkvSchema, None);
+            it.next_header()?;
+            it.push_element()?;
+            let tracks = it.next_element::<TracksElement>()?;
+            assert_eq!(tracks.tracks[0].flags, expected, "FlagDefault: {flag:?}");
+        }
+        Ok(())
     }
 }
