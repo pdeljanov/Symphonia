@@ -384,6 +384,11 @@ impl PacketInfo {
         (data_pos / self.block_size) * self.frames_per_block.get()
     }
 
+    /// Get the position, relative to the start of the data, of the block containing a frame.
+    pub fn get_data_pos_of(&self, frame: u64) -> u64 {
+        (frame / self.frames_per_block) * self.block_size.get()
+    }
+
     pub fn get_actual_ts(&self, ts: Timestamp) -> Timestamp {
         let max_frames_per_packet = self.max_frames_per_packet.get();
         ts.align_towards_zero(Duration::from(max_frames_per_packet))
@@ -476,4 +481,26 @@ pub fn append_data_params(track: &mut Track, data_len: u64, packet_info: &Packet
     track.with_num_frames(num_frames);
     // Duration equals the number of frames because the timebase is always 1 / sample rate.
     track.with_duration(Duration::from(num_frames));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_data_pos_of_frame() {
+        // IMA ADPCM, mono: a 256 byte block holds 505 frames, and 2 blocks make a packet.
+        let info = PacketInfo::with_blocks(256, 505).unwrap();
+        assert_eq!(info.get_data_pos_of(0), 0);
+        assert_eq!(info.get_data_pos_of(504), 0);
+        assert_eq!(info.get_data_pos_of(505), 256);
+
+        // A seek must land on the packet it reports.
+        let actual_ts = info.get_actual_ts(Timestamp::new(50_000)).get() as u64;
+        assert_eq!(info.get_num_frames_at(info.get_data_pos_of(actual_ts)), actual_ts);
+
+        // 16-bit stereo PCM: every frame is a block.
+        let info = PacketInfo::without_blocks(4).unwrap();
+        assert_eq!(info.get_data_pos_of(50_000), 200_000);
+    }
 }

@@ -294,7 +294,7 @@ impl FormatReader for WavReader<'_> {
 
         // Calculate the absolute byte offset of the desired audio frame.
         let seek_pos =
-            self.data_start_pos + (actual_ts.get() as u64 * self.packet_info.block_size.get());
+            self.data_start_pos + self.packet_info.get_data_pos_of(actual_ts.get() as u64);
 
         // If the reader supports seeking we can seek directly to the frame's offset wherever it may
         // be.
