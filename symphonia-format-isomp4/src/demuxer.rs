@@ -145,6 +145,9 @@ pub struct IsoMp4Reader<'s> {
     track_states: Vec<TrackState>,
     /// Optional, movie extends atom used for fragmented streams.
     moov: Arc<MoovAtom>,
+    /// If `Some`, only samples from the tracks with these track IDs are delivered. If `None`, all
+    /// tracks are delivered.
+    selected_tracks: Option<Vec<u32>>,
 }
 
 impl<'s> IsoMp4Reader<'s> {
@@ -338,7 +341,21 @@ impl<'s> IsoMp4Reader<'s> {
         media_info.with_time_base(TimeBase::from_recip(moov.mvhd.timescale));
         media_info.with_duration(Duration::new(moov.mvhd.duration));
 
-        Ok(IsoMp4Reader { iter: it, media_info, tracks, metadata, track_states, segs, moov })
+        Ok(IsoMp4Reader {
+            iter: it,
+            media_info,
+            tracks,
+            metadata,
+            track_states,
+            segs,
+            moov,
+            selected_tracks: None,
+        })
+    }
+
+    /// Returns `true` if samples from the track with `track_id` should be delivered.
+    fn is_track_selected(&self, track_id: u32) -> bool {
+        self.selected_tracks.as_ref().is_none_or(|ids| ids.contains(&track_id))
     }
 
     /// Idempotently gets information regarding the next sample of the media stream. This function
@@ -620,6 +637,13 @@ impl FormatReader for IsoMp4Reader<'_> {
         let next_sample_info = loop {
             // Using the current set of segments, try to get the next sample info.
             if let Some(info) = self.next_sample_info()? {
+                // If the track is not selected, advance the track state without reading the
+                // sample data, then look for the next selected sample.
+                if !self.is_track_selected(info.track_id) {
+                    let _ = self.consume_next_sample(&info)?;
+                    continue;
+                }
+
                 break info;
             }
             else {
@@ -666,6 +690,11 @@ impl FormatReader for IsoMp4Reader<'_> {
 
     fn tracks(&self) -> &[Track] {
         &self.tracks
+    }
+
+    fn select_tracks(&mut self, track_ids: &[u32]) -> Result<()> {
+        self.selected_tracks = Some(track_ids.to_vec());
+        Ok(())
     }
 
     fn seek(&mut self, _mode: SeekMode, to: SeekTo) -> Result<SeekedTo> {
