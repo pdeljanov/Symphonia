@@ -366,6 +366,12 @@ fn parse_vorbis_comment(buf: &[u8]) -> Result<ParsedComment> {
     }
 }
 
+/// The maximum length of a single Vorbis comment, in bytes.
+///
+/// Each comment is read into memory in its entirety, so the declared length is capped to bound
+/// the amount of memory a corrupt or malicious stream can make the reader allocate.
+const MAX_COMMENT_LEN: u32 = 16 * 1024 * 1024;
+
 pub fn read_vorbis_comment<B: ReadBytes>(
     reader: &mut B,
     builder: &mut MetadataBuilder,
@@ -388,8 +394,12 @@ pub fn read_vorbis_comment<B: ReadBytes>(
         // Read the comment string length in bytes.
         let comment_length = reader.read_u32()?;
 
+        // Reject comments that exceed the maximum length before reading them.
+        if comment_length > MAX_COMMENT_LEN {
+            return decode_error("meta (vorbis): comment length exceeds maximum");
+        }
+
         // Read the comment string.
-        // TODO: Apply a limit.
         let comment_data = reader.read_boxed_slice_exact(comment_length as usize)?;
 
         // Parse the Vorbis comment and handle the parsed output.
@@ -473,7 +483,14 @@ pub fn read_vorbis_comment<B: ReadBytes>(
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+
+    use symphonia_core::errors::Error;
+    use symphonia_core::io::{BufReader, ReadBytes};
+    use symphonia_core::meta::MetadataBuilder;
     use symphonia_core::units::Time;
+
+    use super::{MAX_COMMENT_LEN, VORBIS_COMMENT_METADATA_INFO, read_vorbis_comment};
 
     #[test]
     fn verify_parse_chapter_timestamp() {
@@ -567,5 +584,121 @@ mod tests {
         // Seconds invalid (> 59).
         assert!(parse_chapter_timestamp("00:00:60.000").is_err());
         assert!(parse_chapter_timestamp("00:00:256.000").is_err());
+    }
+
+    /// A `ReadBytes` reader that records the length of any `read_boxed_slice_exact` request
+    /// instead of performing the read. This makes it possible to observe the requested allocation
+    /// size without allocating an untrusted amount of memory.
+    struct BoxedSliceReadRecorder<'a> {
+        inner: BufReader<'a>,
+        boxed_slice_len: Option<usize>,
+    }
+
+    impl<'a> BoxedSliceReadRecorder<'a> {
+        fn new(buf: &'a [u8]) -> Self {
+            Self { inner: BufReader::new(buf), boxed_slice_len: None }
+        }
+    }
+
+    impl ReadBytes for BoxedSliceReadRecorder<'_> {
+        fn read_byte(&mut self) -> io::Result<u8> {
+            self.inner.read_byte()
+        }
+
+        fn read_double_bytes(&mut self) -> io::Result<[u8; 2]> {
+            self.inner.read_double_bytes()
+        }
+
+        fn read_triple_bytes(&mut self) -> io::Result<[u8; 3]> {
+            self.inner.read_triple_bytes()
+        }
+
+        fn read_quad_bytes(&mut self) -> io::Result<[u8; 4]> {
+            self.inner.read_quad_bytes()
+        }
+
+        fn read_buf(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read_buf(buf)
+        }
+
+        fn read_buf_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
+            self.inner.read_buf_exact(buf)
+        }
+
+        fn read_boxed_slice_exact(&mut self, len: usize) -> io::Result<Box<[u8]>> {
+            self.boxed_slice_len = Some(len);
+            // Refuse the read instead of allocating `len` bytes.
+            Err(io::Error::other("refused boxed slice read"))
+        }
+
+        fn scan_bytes_aligned<'b>(
+            &mut self,
+            pattern: &[u8],
+            align: usize,
+            buf: &'b mut [u8],
+        ) -> io::Result<&'b mut [u8]> {
+            self.inner.scan_bytes_aligned(pattern, align, buf)
+        }
+
+        fn ignore_bytes(&mut self, count: u64) -> io::Result<()> {
+            self.inner.ignore_bytes(count)
+        }
+
+        fn pos(&self) -> u64 {
+            self.inner.pos()
+        }
+    }
+
+    /// Builds a Vorbis Comment payload with an empty vendor string and a single comment declaring
+    /// `comment_length` bytes of data, without providing any of the comment data.
+    fn vorbis_comment_with_declared_len(comment_length: u32) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.extend_from_slice(&comment_length.to_le_bytes());
+        payload
+    }
+
+    #[test]
+    fn verify_oversized_comment_length_is_rejected() {
+        // A comment declaring u32::MAX bytes of data must be rejected with a decode error, and
+        // the declared length must never be forwarded to the reader as a read request.
+        let payload = vorbis_comment_with_declared_len(u32::MAX);
+        let mut reader = BoxedSliceReadRecorder::new(&payload);
+        let mut builder = MetadataBuilder::new(VORBIS_COMMENT_METADATA_INFO);
+        let mut side_data = Default::default();
+
+        let result = read_vorbis_comment(&mut reader, &mut builder, &mut side_data);
+
+        assert!(matches!(result, Err(Error::DecodeError(_))), "unexpected result: {result:?}");
+        assert_eq!(reader.boxed_slice_len, None);
+    }
+
+    #[test]
+    fn verify_oversized_comment_length_is_decode_error_on_truncated_data() {
+        // Even when the underlying data is truncated, a comment length just above the limit must
+        // be reported as a decode error instead of an I/O underrun.
+        let payload = vorbis_comment_with_declared_len(MAX_COMMENT_LEN + 1);
+        let mut reader = BufReader::new(&payload);
+        let mut builder = MetadataBuilder::new(VORBIS_COMMENT_METADATA_INFO);
+        let mut side_data = Default::default();
+
+        let result = read_vorbis_comment(&mut reader, &mut builder, &mut side_data);
+
+        assert!(matches!(result, Err(Error::DecodeError(_))), "unexpected result: {result:?}");
+    }
+
+    #[test]
+    fn verify_comment_length_limit_is_inclusive() {
+        // A comment of exactly the maximum length still passes the length check and is requested
+        // from the reader.
+        let payload = vorbis_comment_with_declared_len(MAX_COMMENT_LEN);
+        let mut reader = BoxedSliceReadRecorder::new(&payload);
+        let mut builder = MetadataBuilder::new(VORBIS_COMMENT_METADATA_INFO);
+        let mut side_data = Default::default();
+
+        let _ = read_vorbis_comment(&mut reader, &mut builder, &mut side_data);
+
+        assert_eq!(reader.boxed_slice_len, Some(MAX_COMMENT_LEN as usize));
     }
 }
