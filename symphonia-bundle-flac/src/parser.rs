@@ -564,14 +564,18 @@ impl PacketParser {
 }
 
 fn calc_sync_info(stream_info: &StreamInfo, header: &FrameHeader) -> SyncInfo {
-    let is_fixed = stream_info.block_len_max == stream_info.block_len_min;
-
     let dur = header.block_num_samples;
 
     let ts = match header.block_sequence {
         BlockSequence::BySample(sample) => sample,
-        BlockSequence::ByFrame(frame) if is_fixed => {
-            u64::from(frame) * u64::from(stream_info.block_len_min)
+        BlockSequence::ByFrame(frame)
+            if stream_info.block_len_max == stream_info.block_len_min
+                || stream_info.block_len_min == 0 =>
+        {
+            // A fixed-blocksize stream numbers frames, and every frame except possibly the last
+            // has the maximum block length. If block_len_min is 0 (not set), block_len_max is the
+            // only known fixed block length.
+            u64::from(frame) * u64::from(stream_info.block_len_max)
         }
         BlockSequence::ByFrame(frame) => {
             // This should not happen in practice.
@@ -603,6 +607,10 @@ fn strict_frame_header_check(
     }
 
     let is_fixed = stream_info.block_len_min == stream_info.block_len_max;
+    // A minimum block length of 0 is invalid, but written by some encoders. In that case the
+    // blocking strategy is not known from the stream info, so accept whichever strategy the frame
+    // header declares.
+    let is_strategy_known = stream_info.block_len_min != 0;
 
     // All blocks should have a block length within the stated bounds. However, the last block may
     // be shorter than the minimum.
@@ -623,8 +631,12 @@ fn strict_frame_header_check(
     // information block, and the sequence number (frame number or sample number) is
     // monotonic given the current state.
     let is_monotonic = match header.block_sequence {
-        BlockSequence::BySample(sample) => !is_fixed && (sample > last_seq || sample == 0),
-        BlockSequence::ByFrame(frame) => is_fixed && (u64::from(frame) > last_seq || frame == 0),
+        BlockSequence::BySample(sample) => {
+            (!is_strategy_known || !is_fixed) && (sample > last_seq || sample == 0)
+        }
+        BlockSequence::ByFrame(frame) => {
+            (!is_strategy_known || is_fixed) && (u64::from(frame) > last_seq || frame == 0)
+        }
     };
 
     if !is_monotonic {
