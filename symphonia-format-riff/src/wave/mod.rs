@@ -88,7 +88,22 @@ impl<'s> WavReader<'s> {
 
         // When ffmpeg encodes wave to stdout the riff (parent) and data (child) chunk lengths are
         // (2^32)-1 since the size is not known ahead of time.
-        let riff_data_len = if riff_len < u32::MAX { Some(riff_len - 4) } else { None };
+        //
+        // Some writers also understate the riff chunk length even though all of the chunk data is
+        // present (e.g. by excluding the 8-byte data chunk header). If the length of the source is
+        // known, let chunks span up to the end of the source instead of rejecting them against a
+        // too small riff length. The 12 bytes preceding the chunks are "RIFF", the length, and
+        // "WAVE".
+        let riff_data_len = if riff_len < u32::MAX {
+            let declared = riff_len - 4;
+            let available = mss
+                .byte_len()
+                .map_or(0, |len| len.saturating_sub(12).min(u64::from(u32::MAX)) as u32);
+            Some(declared.max(available))
+        }
+        else {
+            None
+        };
 
         let mut riff_chunks =
             ChunksReader::<RiffWaveChunks>::new(riff_data_len, ByteOrder::LittleEndian);
