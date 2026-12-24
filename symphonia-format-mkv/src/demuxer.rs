@@ -343,25 +343,67 @@ impl<'s> MkvReader<'s> {
     }
 
     fn seek_track_by_ts_forward(&mut self, track_id: u32, ts: Timestamp) -> Result<SeekedTo> {
-        let actual_ts = 'out: loop {
-            // Skip frames from the buffer until the given timestamp
-            while let Some(frame) = self.frames.front() {
-                let next_frame_pts = frame
-                    .pts
-                    .into_ts()
-                    .checked_add(frame.dur.into_dur())
-                    .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
+        // An accurate seek must land on the last frame of the track that starts at or before the
+        // requested timestamp. Frames with a duration contain the timestamp if they start at or
+        // before, and end at or after it. Frames without a duration (i.e. a zero duration) are assumed
+        // to last until the next frame of the track is presented, so a frame can only be chosen
+        // as the landing frame once the following frame of the track is known. Hold the frame
+        // that is currently the best candidate aside until then.
+        let mut candidate: Option<(Frame, Timestamp)> = None;
 
-                if next_frame_pts >= ts && frame.track_num == track_id {
-                    break 'out frame.pts.into_ts();
-                }
-                else {
+        let actual_ts = 'out: loop {
+            while let Some(frame) = self.frames.front() {
+                let frame_pts = frame.pts.into_ts();
+
+                if frame.track_num != track_id {
                     self.frames.pop_front();
+                    continue;
                 }
+
+                if frame_pts > ts {
+                    // This frame starts after the requested timestamp, so it cannot be the landing
+                    // frame. Land on the last candidate frame instead, or on this frame if there
+                    // is no candidate (i.e. the track starts after the requested timestamp).
+                    if let Some((frame, candidate_pts)) = candidate.take() {
+                        self.frames.push_front(frame);
+                        break 'out candidate_pts;
+                    }
+                    break 'out frame_pts;
+                }
+
+                let frame_dur = frame.dur.into_dur();
+
+                if !frame_dur.is_zero() {
+                    // The frame has a known duration, so it contains the requested timestamp if it
+                    // ends at or after it.
+                    let next_frame_pts = frame_pts
+                        .checked_add(frame_dur)
+                        .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
+
+                    if next_frame_pts >= ts {
+                        break 'out frame_pts;
+                    }
+
+                    // The frame ends before the requested timestamp. Skip it, and discard any
+                    // candidate because a frame without a duration lasts only until this frame.
+                    candidate = None;
+                    self.frames.pop_front();
+                    continue;
+                }
+
+                // The frame has no duration, so it is assumed to last until the next frame of the
+                // track. It is the best candidate so far, but keep looking ahead to see if the
+                // next frame of the track also starts at or before the requested timestamp.
+                candidate = self.frames.pop_front().map(|frame| (frame, frame_pts));
             }
 
             if !self.next_element()? {
-                // There are no more elements.
+                // There are no more elements. The last candidate frame, if any, is the closest
+                // frame at or before the requested timestamp.
+                if let Some((frame, candidate_pts)) = candidate.take() {
+                    self.frames.push_front(frame);
+                    break 'out candidate_pts;
+                }
                 return Err(Error::SeekError(SeekErrorKind::OutOfRange));
             }
         };
