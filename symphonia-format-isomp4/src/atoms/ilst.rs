@@ -5,10 +5,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+use std::io::Cursor;
 use std::sync::Arc;
 
 use symphonia_core::errors::Error;
-use symphonia_core::io::{BufReader, ReadBytes};
+use symphonia_core::io::{BufReader, MediaSourceStream, ReadBytes};
 use symphonia_core::meta::well_known::METADATA_ID_ISOMP4;
 use symphonia_core::meta::{
     ContentAdvisory, MetadataBuilder, MetadataInfo, MetadataRevision, RawTag, StandardTag,
@@ -939,6 +940,50 @@ impl Atom for IlstAtom {
 
         Ok(IlstAtom { metadata: mb.build() })
     }
+}
+
+/// Reads and parses an `ilst` atom into a [`MetadataRevision`].
+///
+/// `buf` must contain a complete `ilst` box, including its atom header, as it appears as a child of
+/// a `meta` atom. The box may use a 32-bit or 64-bit size, or a size of 0 to indicate that it
+/// extends to the end of `buf`. Any bytes after the end of the box are ignored.
+///
+/// The returned metadata is the same as the metadata `IsoMp4Reader` would produce for the same
+/// `ilst` bytes. If `buf` does not start with an `ilst` atom, or if any atom header or payload is
+/// invalid or truncated, an error is returned.
+///
+/// # Example
+///
+/// ```no_run
+/// use symphonia_format_isomp4::read_ilst;
+///
+/// # fn example(ilst: &[u8]) -> symphonia_core::errors::Result<()> {
+/// let metadata = read_ilst(ilst)?;
+/// for tag in &metadata.media.tags {
+///     println!("{}: {}", tag.raw.key, tag.raw.value);
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub fn read_ilst(buf: &[u8]) -> symphonia_core::errors::Result<MetadataRevision> {
+    let mut mss = MediaSourceStream::new(Box::new(Cursor::new(buf)), Default::default());
+
+    // A standalone ilst box must begin with the ilst atom header.
+    let header = AtomHeader::read(&mut mss)?;
+
+    if header.atom_type() != AtomType::MetaList {
+        return Err(Error::DecodeError("isomp4 (ilst): expected an ilst atom"));
+    }
+
+    // If the atom declares a size, iteration is bounded by the end of the atom. A size of 0 means
+    // the atom extends to the end of the buffer.
+    let end = header.end().unwrap_or(buf.len() as u64);
+
+    let mut it = AtomIterator::new(mss, Some(end));
+
+    let ilst = IlstAtom::read(&mut it, &header)?;
+
+    Ok(ilst.metadata)
 }
 
 /// Get a raw tag key for a given metadata atom type.
