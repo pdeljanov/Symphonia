@@ -216,6 +216,10 @@ impl ProbeableFormat<'_> for WavReader<'_> {
             ),
         ]
     }
+
+    fn probe_anchored_at_start() -> bool {
+        true
+    }
 }
 
 impl FormatReader for WavReader<'_> {

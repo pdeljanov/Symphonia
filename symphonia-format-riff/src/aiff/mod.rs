@@ -356,6 +356,10 @@ impl ProbeableFormat<'_> for AiffReader<'_> {
             ),
         ]
     }
+
+    fn probe_anchored_at_start() -> bool {
+        true
+    }
 }
 
 impl FormatReader for AiffReader<'_> {
