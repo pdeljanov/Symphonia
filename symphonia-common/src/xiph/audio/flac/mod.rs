@@ -76,7 +76,9 @@ fn flac_channels_to_channels(channels: u32) -> Channels {
 
 #[derive(Debug, Default)]
 pub struct StreamInfo {
-    /// The minimum and maximum number of decoded samples per block of audio.
+    /// The minimum and maximum number of decoded samples per block of audio. A minimum of 0 is
+    /// invalid per the FLAC specification, but is written by some encoders and treated as
+    /// unspecified.
     pub block_len_min: u16,
     pub block_len_max: u16,
     /// The minimum and maximum byte length of an encoded block (frame) of audio. Either value may
@@ -114,8 +116,10 @@ impl StreamInfo {
         info.block_len_min = reader.read_be_u16()?;
         info.block_len_max = reader.read_be_u16()?;
 
-        // Validate the block length bounds are in the range [16, 65535] samples.
-        if info.block_len_min < 16 || info.block_len_max < 16 {
+        // Validate the block length bounds are in the range [16, 65535] samples. A minimum block
+        // length of 0 is invalid, but some encoders write it; tolerate it and treat the minimum as
+        // unspecified.
+        if (info.block_len_min < 16 && info.block_len_min != 0) || info.block_len_max < 16 {
             return decode_error("flac: minimum block length is 16 samples");
         }
 
