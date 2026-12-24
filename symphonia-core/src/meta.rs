@@ -836,9 +836,20 @@ impl Metadata<'_> {
     /// If there are newer `Metadata` revisions, advances the `MetadataLog` by discarding the
     /// current revision and replacing it with the next revision, returning the discarded
     /// `Metadata`. When there are no newer revisions, `None` is returned. As such, `pop` will never
-    /// completely empty the log.
+    /// completely empty the log. To discard the last remaining revision as well, use
+    /// [`clear`](Self::clear).
     pub fn pop(&mut self) -> Option<MetadataRevision> {
         if self.revisions.len() > 1 { self.revisions.pop_front() } else { None }
+    }
+
+    /// Discards all metadata revisions in the log, including the last remaining revision. Any tags
+    /// and visuals held by the discarded revisions are released.
+    ///
+    /// After this call, [`current`](Self::current), [`pop`](Self::pop), and
+    /// [`skip_to_latest`](Self::skip_to_latest) return `None`, and [`is_latest`](Self::is_latest)
+    /// returns `true`. The log remains usable: revisions pushed afterwards can be read as usual.
+    pub fn clear(&mut self) {
+        self.revisions.clear();
     }
 }
 
@@ -875,6 +886,13 @@ impl MetadataLog {
         while let Some(revision) = other.revisions.pop_back() {
             self.revisions.push_front(revision)
         }
+    }
+
+    /// Discards all metadata revisions in the log, including the last remaining revision. Any tags
+    /// and visuals held by the discarded revisions are released. Unlike
+    /// [`push`](Self::push) and [`pop`](Metadata::pop), the log may be empty after this call.
+    pub fn clear(&mut self) {
+        self.revisions.clear();
     }
 }
 
@@ -945,4 +963,103 @@ pub mod well_known {
     pub const METADATA_ID_MATROSKA: MetadataId = MetadataId(0x403);
     /// ISOMP4 tags
     pub const METADATA_ID_ISOMP4: MetadataId = MetadataId(0x404);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{
+        MetadataBuilder, MetadataInfo, MetadataLog, MetadataRevision, RawValue, StandardTag, Tag,
+        well_known,
+    };
+
+    const INFO: MetadataInfo = MetadataInfo {
+        metadata: well_known::METADATA_ID_VORBIS_COMMENT,
+        short_name: "vorbis-comment",
+        long_name: "Vorbis Comment",
+    };
+
+    fn revision_with_title(title: &Arc<String>) -> MetadataRevision {
+        let mut builder = MetadataBuilder::new(INFO);
+        builder.add_tag(Tag::new_from_parts(
+            "TITLE",
+            title.clone(),
+            Some(StandardTag::TrackTitle(title.clone())),
+        ));
+        builder.build()
+    }
+
+    fn title(revision: &MetadataRevision) -> Option<&str> {
+        revision.media.tags.first().map(|tag| match &tag.raw.value {
+            RawValue::String(s) => s.as_str(),
+            _ => unreachable!(),
+        })
+    }
+
+    #[test]
+    fn metadata_clear_discards_all_revisions_and_releases_memory() {
+        let first = Arc::new("first".to_string());
+        let last = Arc::new("last".to_string());
+        let first_weak = Arc::downgrade(&first);
+        let last_weak = Arc::downgrade(&last);
+
+        let mut log = MetadataLog::default();
+        log.push(revision_with_title(&first));
+        log.push(revision_with_title(&last));
+        drop(first);
+        drop(last);
+
+        {
+            let mut metadata = log.metadata();
+            assert!(!metadata.is_latest());
+            assert_eq!(title(metadata.current().unwrap()), Some("first"));
+
+            metadata.clear();
+
+            assert!(metadata.is_latest());
+            assert!(metadata.current().is_none());
+            assert!(metadata.pop().is_none());
+            assert!(metadata.skip_to_latest().is_none());
+        }
+        assert!(first_weak.upgrade().is_none());
+        assert!(last_weak.upgrade().is_none());
+        assert!(log.metadata().current().is_none());
+    }
+
+    #[test]
+    fn metadata_can_be_read_again_after_clear() {
+        let first = Arc::new("first".to_string());
+        let second = Arc::new("second".to_string());
+
+        let mut log = MetadataLog::default();
+        log.push(revision_with_title(&first));
+        log.metadata().clear();
+
+        log.push(revision_with_title(&second));
+
+        let mut metadata = log.metadata();
+        assert!(metadata.is_latest());
+        assert_eq!(title(metadata.current().unwrap()), Some("second"));
+        assert!(metadata.pop().is_none());
+    }
+
+    #[test]
+    fn log_clear_empties_log() {
+        let mut log = MetadataLog::default();
+        log.push(revision_with_title(&Arc::new("first".to_string())));
+        log.push(revision_with_title(&Arc::new("second".to_string())));
+
+        log.clear();
+
+        {
+            let mut metadata = log.metadata();
+            assert!(metadata.current().is_none());
+            assert!(metadata.pop().is_none());
+            assert!(metadata.is_latest());
+        }
+
+        log.push(revision_with_title(&Arc::new("third".to_string())));
+        assert_eq!(title(log.metadata().current().unwrap()), Some("third"));
+    }
 }
