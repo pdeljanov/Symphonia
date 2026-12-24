@@ -180,6 +180,9 @@ struct GenericProbeMatch {
     specific: ProbeMatch,
     /// Anchors.
     anchors: Anchors,
+    /// If `true`, the markers of this match are only valid at the start of the media source stream,
+    /// or immediately following any leading metadata.
+    anchored: bool,
 }
 
 impl GenericProbeMatch {
@@ -233,6 +236,18 @@ pub trait ProbeableFormat<'s>: FormatReader + Scoreable {
     /// Returns a list of probe data that a [`Probe`] will use to determine if the reader
     /// implementing this trait may support the media source stream.
     fn probe_data() -> &'static [ProbeFormatData];
+
+    /// Returns `true` if the format's markers are only valid at the start of the media source
+    /// stream, or immediately following any leading metadata, and must not be matched after
+    /// skipping unrecognized bytes (e.g., RIFF-based formats).
+    ///
+    /// Defaults to `false`, meaning markers may be matched anywhere within the stream.
+    fn probe_anchored_at_start() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
 }
 
 /// To support probing, a `MetadataReader` must implement the `ProbeableMetadata` trait.
@@ -361,6 +376,7 @@ impl Probe {
                     factory: |mss, opts| P::try_probe_new(mss, opts),
                 },
                 anchors: Anchors::None,
+                anchored: P::probe_anchored_at_start(),
             };
 
             self.register(tier, candidate);
@@ -382,6 +398,7 @@ impl Probe {
                     factory: |mss, opts| P::try_probe_new(mss, opts),
                 },
                 anchors: data.anchors,
+                anchored: false,
             };
 
             match data.anchors {
@@ -448,9 +465,15 @@ impl Probe {
             }
         }
 
+        // The position at which a format that requires its markers to be anchored at the start of
+        // the stream may begin. This is the start of the stream, or the position immediately
+        // following leading metadata that was itself matched at the anchor. Once unrecognized
+        // bytes are skipped the anchor is lost, and becomes `None`.
+        let mut anchor_pos = Some(mss.pos());
+
         // Loop over all elements in the stream until a container format is found.
         loop {
-            match self.next(&mut mss, hint)? {
+            match self.next(&mut mss, hint, &mut anchor_pos)? {
                 // If a container format is found, return an instance to it's reader.
                 ProbeMatch::Format { factory, .. } => {
                     // Instantiate the format reader.
@@ -462,6 +485,12 @@ impl Probe {
                     let mut reader = factory(mss, meta_opts)?;
                     read_and_append_metadata(&mut reader, &mut fmt_opts)?;
                     mss = reader.into_inner();
+
+                    // If the metadata was matched at the anchor, then the anchor moves to the
+                    // position immediately following the metadata.
+                    if anchor_pos.is_some() {
+                        anchor_pos = Some(mss.pos());
+                    }
                 }
             }
         }
@@ -512,8 +541,10 @@ impl Probe {
                 // Re-align to the start of the marker.
                 mss.seek_buffered_rel(-2);
 
+                let marker_pos = mss.pos();
+
                 if let Some(ProbeMatch::Metadata { factory, .. }) =
-                    self.find_best_reader(&mut mss, true)?
+                    self.find_best_reader(&mut mss, true, marker_pos, None)?
                 {
                     let mut reader = factory(mss, meta_opts)?;
 
@@ -545,7 +576,15 @@ impl Probe {
 
     /// Scans the provided `MediaSourceStream` from the current position for the best next metadata
     /// or format reader. If a match is found, returns it.
-    fn next(&self, mss: &mut MediaSourceStream<'_>, _hint: &Hint) -> Result<ProbeMatch> {
+    ///
+    /// `anchor_pos` is the position where a format requiring its markers to be anchored at the
+    /// start of the stream may begin. It is invalidated if a match is made elsewhere.
+    fn next(
+        &self,
+        mss: &mut MediaSourceStream<'_>,
+        _hint: &Hint,
+        anchor_pos: &mut Option<u64>,
+    ) -> Result<ProbeMatch> {
         let mut win = 0u16;
 
         let init_pos = mss.pos();
@@ -574,9 +613,20 @@ impl Probe {
                 // Re-align the stream to the start of the marker.
                 mss.seek_buffered_rel(-2);
 
+                // The position of the start of the marker.
+                let marker_pos = mss.pos();
+
                 // Try to find the best matching format or metadata.
-                if let Some(probed) = self.find_best_reader(mss, false)? {
-                    warn_junk_bytes(mss.pos(), init_pos);
+                if let Some(probed) = self.find_best_reader(mss, false, marker_pos, *anchor_pos)? {
+                    warn_junk_bytes(marker_pos, init_pos);
+
+                    // A match made anywhere other than the anchor means the stream does not begin
+                    // with this format (or its leading metadata), so no format may be anchored at
+                    // the start of the stream from this point onward.
+                    if *anchor_pos != Some(marker_pos) {
+                        *anchor_pos = None;
+                    }
+
                     return Ok(probed);
                 }
 
@@ -602,6 +652,8 @@ impl Probe {
         &self,
         mss: &mut MediaSourceStream,
         is_trailing: bool,
+        marker_pos: u64,
+        anchor_pos: Option<u64>,
     ) -> Result<Option<ProbeMatch>> {
         // Read upto a 16 byte window starting with the marker.
         let mut win = [0u8; 16];
@@ -613,23 +665,41 @@ impl Probe {
         // TODO: Only pass &win[..win_len].
 
         // Try to find a descriptor in the preferred tier.
-        if let Some(inst) =
-            find_reader(mss, &self.preferred, win, self.opts.max_score_depth, is_trailing)?
-        {
+        if let Some(inst) = find_reader(
+            mss,
+            &self.preferred,
+            win,
+            self.opts.max_score_depth,
+            is_trailing,
+            marker_pos,
+            anchor_pos,
+        )? {
             return Ok(Some(inst));
         }
 
         // Try to find a descriptor in the standard tier.
-        if let Some(inst) =
-            find_reader(mss, &self.standard, win, self.opts.max_score_depth, is_trailing)?
-        {
+        if let Some(inst) = find_reader(
+            mss,
+            &self.standard,
+            win,
+            self.opts.max_score_depth,
+            is_trailing,
+            marker_pos,
+            anchor_pos,
+        )? {
             return Ok(Some(inst));
         }
 
         // Try to find a descriptor in the fallback tier.
-        if let Some(inst) =
-            find_reader(mss, &self.fallback, win, self.opts.max_score_depth, is_trailing)?
-        {
+        if let Some(inst) = find_reader(
+            mss,
+            &self.fallback,
+            win,
+            self.opts.max_score_depth,
+            is_trailing,
+            marker_pos,
+            anchor_pos,
+        )? {
             return Ok(Some(inst));
         }
 
@@ -670,12 +740,19 @@ fn find_reader(
     win: [u8; 16],
     max_depth: u16,
     is_trailing: bool,
+    marker_pos: u64,
+    anchor_pos: Option<u64>,
 ) -> Result<Option<ProbeMatch>> {
     // Ensure the seekback buffer can satisfy the maximum amount of bytes a score operation may
     // consume.
     mss.ensure_seekback_buffer(usize::from(max_depth));
 
     for desc in descs.iter().filter(|d| d.should_test(is_trailing)) {
+        // The markers of an anchored match are only valid at the anchor position.
+        if desc.anchored && anchor_pos != Some(marker_pos) {
+            continue;
+        }
+
         // If any format descriptor marker matches, then the format should be scored.
         let should_score = desc.spec.markers.iter().any(|marker| {
             let is_match = win[0..marker.len()] == **marker;
