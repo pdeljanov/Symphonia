@@ -12,7 +12,7 @@ use std::fmt;
 
 use crate::codecs::{CodecParameters, audio, subtitle, video};
 use crate::common::FourCc;
-use crate::errors::Result;
+use crate::errors::{Result, unsupported_error};
 use crate::io::MediaSourceStream;
 use crate::meta::{ChapterGroup, Metadata, MetadataLog};
 use crate::packet::Packet;
@@ -591,7 +591,33 @@ pub trait FormatReader: Send + Sync {
     fn seek(&mut self, mode: SeekMode, to: SeekTo) -> Result<SeekedTo>;
 
     /// Gets a list of tracks in the container.
+    ///
+    /// This always lists every track in the container, regardless of any track selection made
+    /// with [`select_tracks`](FormatReader::select_tracks).
     fn tracks(&self) -> &[Track];
+
+    /// Restricts the packets returned by [`next_packet`](FormatReader::next_packet) to those
+    /// belonging to the tracks with the listed track IDs.
+    ///
+    /// Samples belonging to tracks that are not selected are skipped without being read or
+    /// allocated, so an application only pays for the sample data of the tracks it asked for.
+    ///
+    /// Passing an empty slice selects no tracks; `next_packet` will not deliver any packets.
+    /// Track IDs that do not exist in the container are ignored and duplicate IDs are allowed.
+    /// Calling this function again replaces the previous selection. To deliver packets from all
+    /// tracks again, pass the IDs of all tracks, or do not call this function at all.
+    ///
+    /// The selection persists across seeks. It does not alter [`tracks`](FormatReader::tracks).
+    ///
+    /// # For Implementations
+    ///
+    /// The default implementation returns `Error::Unsupported`. A reader that cannot honor a
+    /// selection must not silently accept it, because the caller would still receive (and pay
+    /// for) packets from the tracks it asked to skip.
+    fn select_tracks(&mut self, track_ids: &[u32]) -> Result<()> {
+        let _ = track_ids;
+        unsupported_error("format: track selection is not supported")
+    }
 
     /// Get the first track of a certain track type.
     fn first_track(&self, track_type: TrackType) -> Option<&Track> {
@@ -663,7 +689,15 @@ fn matches_track_type(track: &Track, track_type: TrackType) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{MediaInfo, Track};
+    use std::io::Cursor;
+
+    use super::{
+        FORMAT_ID_NULL, FormatInfo, FormatReader, MediaInfo, Metadata, MetadataLog, SeekMode,
+        SeekTo, SeekedTo, Track,
+    };
+    use crate::errors::{Error, Result, SeekErrorKind, seek_error};
+    use crate::io::MediaSourceStream;
+    use crate::packet::Packet;
     use crate::units::{Duration, TimeBase};
 
     #[test]
@@ -690,6 +724,58 @@ mod tests {
         let media_info = MediaInfo::from_tracks(&[shorter, saturating_longest.clone()]);
         assert_eq!(media_info.time_base, saturating_longest.time_base);
         assert_eq!(media_info.duration, saturating_longest.duration);
+    }
+
+    struct NoTrackSelectionReader {
+        metadata: MetadataLog,
+        media_info: MediaInfo,
+    }
+
+    impl NoTrackSelectionReader {
+        const FORMAT_INFO: FormatInfo =
+            FormatInfo { format: FORMAT_ID_NULL, short_name: "test", long_name: "Test Format" };
+    }
+
+    impl FormatReader for NoTrackSelectionReader {
+        fn format_info(&self) -> &FormatInfo {
+            &Self::FORMAT_INFO
+        }
+
+        fn media_info(&self) -> &MediaInfo {
+            &self.media_info
+        }
+
+        fn metadata(&mut self) -> Metadata<'_> {
+            self.metadata.metadata()
+        }
+
+        fn seek(&mut self, _: SeekMode, _: SeekTo) -> Result<SeekedTo> {
+            seek_error(SeekErrorKind::Unseekable)
+        }
+
+        fn tracks(&self) -> &[Track] {
+            &[]
+        }
+
+        fn next_packet(&mut self) -> Result<Option<Packet>> {
+            Ok(None)
+        }
+
+        fn into_inner<'s>(self: Box<Self>) -> MediaSourceStream<'s>
+        where
+            Self: 's,
+        {
+            MediaSourceStream::new(Box::new(Cursor::new(Vec::new())), Default::default())
+        }
+    }
+
+    #[test]
+    fn verify_select_tracks_default_is_unsupported() {
+        let mut reader = NoTrackSelectionReader {
+            metadata: MetadataLog::default(),
+            media_info: MediaInfo::new(),
+        };
+        assert!(matches!(reader.select_tracks(&[0]), Err(Error::Unsupported(_))));
     }
 }
 
