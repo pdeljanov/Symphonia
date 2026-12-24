@@ -423,7 +423,33 @@ impl VorbisCodebook {
 
 #[cfg(test)]
 mod tests {
-    use super::{ilog, lookup1_values, synthesize_codewords};
+    use symphonia_core::io::BitReaderRtl;
+
+    use super::{VorbisCodebook, ilog, lookup1_values, synthesize_codewords};
+
+    struct BitWriterRtl {
+        buf: Vec<u8>,
+        bit: usize,
+    }
+
+    impl BitWriterRtl {
+        fn new() -> Self {
+            BitWriterRtl { buf: Vec::new(), bit: 0 }
+        }
+
+        fn write_bits(&mut self, value: u32, num_bits: u32) {
+            for i in 0..num_bits {
+                if self.bit % 8 == 0 {
+                    self.buf.push(0);
+                }
+                if (value >> i) & 1 != 0 {
+                    let last = self.buf.len() - 1;
+                    self.buf[last] |= 1 << (self.bit % 8);
+                }
+                self.bit += 1;
+            }
+        }
+    }
 
     #[test]
     fn verify_ilog() {
@@ -487,5 +513,30 @@ mod tests {
         // These codebooks are overspecified and shouldn't panic.
         assert!(synthesize_codewords(&[1, 1, 1]).is_err());
         assert!(synthesize_codewords(&[1, 1, 32]).is_err());
+    }
+
+    #[test]
+    fn verify_synthesize_codewords_length_above_32() {
+        // Codeword lengths are limited to 32 bits by the Vorbis I specification (section 3.2.1).
+        assert!(synthesize_codewords(&[33]).is_err());
+        assert!(synthesize_codewords(&[32, 33]).is_err());
+    }
+
+    #[test]
+    fn verify_read_ordered_codebook_length_above_32() {
+        // An ordered codebook whose codeword length climbs above 32 must be rejected with a decode
+        // error instead of panicking in synthesize_codewords.
+        let mut bw = BitWriterRtl::new();
+        bw.write_bits(0x564342, 24); // Sync.
+        bw.write_bits(1, 16); // Dimensions.
+        bw.write_bits(2, 24); // Entries.
+        bw.write_bits(1, 1); // Ordered codeword lengths.
+        bw.write_bits(31, 5); // Initial codeword length: 31 + 1 = 32.
+        bw.write_bits(1, 2); // One entry of length 32.
+        bw.write_bits(1, 1); // One entry of length 33.
+        bw.write_bits(0, 4); // Lookup type: none.
+
+        let mut bs = BitReaderRtl::new(&bw.buf);
+        assert!(VorbisCodebook::read(&mut bs).is_err());
     }
 }
