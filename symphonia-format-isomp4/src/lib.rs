@@ -18,4 +18,5 @@ mod demuxer;
 mod fp;
 mod stream;
 
+pub use atoms::ilst::read_ilst;
 pub use demuxer::IsoMp4Reader;

@@ -348,6 +348,31 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
         }
     }
 
+    /// Pushes a virtual parent element onto the stack without reading an element header from the
+    /// stream.
+    ///
+    /// This allows elements that are normally nested within a container element to be read
+    /// standalone, as if they were still nested within that container. The virtual parent has an
+    /// unknown size and consumes no input.
+    pub(crate) fn push_virtual_parent(&mut self, parent_id: u32) -> Result<()> {
+        // Do not exceed the maximum depth allowed by the schema.
+        if self.stack.len() >= S::MAX_DEPTH {
+            return Err(EbmlError::MaximumDepthReached);
+        }
+
+        let header = EbmlElementHeader {
+            id: parent_id,
+            depth: self.depth(),
+            header_size: 0,
+            element_info: self.schema.get_element_info(parent_id).copied(),
+            data_size: None,
+            pos: 0,
+        };
+
+        self.stack.push(header);
+        Ok(())
+    }
+
     /// If the iterator has descended into an element, ascends iteration to the parent element.
     pub(crate) fn pop_element(&mut self) -> Result<()> {
         if let Some(header) = self.stack.pop() {

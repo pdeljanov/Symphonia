@@ -6,6 +6,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use std::collections::HashMap;
+use std::io::Cursor;
 use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use symphonia_core::codecs::video::well_known::extra_data::{
     VIDEO_EXTRA_DATA_ID_DOLBY_VISION_CONFIG, VIDEO_EXTRA_DATA_ID_DOLBY_VISION_EL_HEVC,
 };
 use symphonia_core::formats::{Attachment, FileAttachment, TrackFlags};
+use symphonia_core::io::MediaSourceStream;
 use symphonia_core::meta::well_known::METADATA_ID_MATROSKA;
 use symphonia_core::meta::{
     Chapter, ChapterGroup, ChapterGroupItem, MetadataBuilder, MetadataInfo, MetadataRevision,
@@ -32,6 +34,9 @@ const MKV_METADATA_INFO: MetadataInfo = MetadataInfo {
     short_name: "mkv",
     long_name: "Matroska / WebM",
 };
+
+/// The EBML element ID of the Matroska `Segment` master element.
+const SEGMENT_ID: u32 = 0x1853_8067;
 
 // NOTES ON READING EBML ELEMENTS
 // ==============================
@@ -1423,6 +1428,90 @@ impl TagsElement {
         // Return media and track-level metadata.
         builder.build()
     }
+
+    /// Convert the tags element into a `MetadataRevision` without a containing segment.
+    ///
+    /// Unlike `into_metadata`, there are no `Tracks`, `Chapters`, or `Attachments` elements to
+    /// provide known target UIDs. Instead, every track UID referenced by this `Tags` element is
+    /// pre-registered so that track-targeted tags are returned in the per-track metadata of the
+    /// revision, keyed by the Matroska track UID. Tags targeting an edition, chapter, or attachment
+    /// UID cannot be represented in a `MetadataRevision` and are discarded.
+    fn into_standalone_metadata(self, is_video: bool) -> MetadataRevision {
+        let mut target_tags: TargetTagsMap = Default::default();
+
+        // Pre-register all track UIDs targeted by this Tags element. A track UID of 0 targets all
+        // tracks and is not itself a track.
+        for tag in self.tags.iter() {
+            if let Some(targets) = &tag.targets {
+                for uid in &targets.uids {
+                    if let TargetUid::Track(uid) = uid {
+                        if *uid != 0 {
+                            target_tags.insert(TargetUid::Track(*uid), Default::default());
+                        }
+                    }
+                }
+            }
+        }
+
+        self.into_metadata(&mut target_tags, is_video)
+    }
+}
+
+/// Reads and parses a standalone Matroska `Tags` element into a `MetadataRevision`.
+///
+/// `buf` must contain a complete `Tags` master element, including its EBML element ID
+/// (`0x1254C367`) and data size, as it appears as a child of a `Segment` element. Any bytes after
+/// the end of the element are ignored.
+///
+/// `is_video` selects the default target type names for target levels that depend on the media
+/// type. For example, target level 50 defaults to `ALBUM` if `is_video` is `false`, and `MOVIE` if
+/// `is_video` is `true`.
+///
+/// Tags are mapped the same way `MkvReader` maps them, with the following differences since the
+/// containing segment is not available:
+///
+/// - Tags targeting a specific track UID are added to the per-track metadata of the returned
+///   revision, keyed by the Matroska track UID. Tags targeting all tracks are applied to every
+///   track UID referenced by this `Tags` element.
+/// - Tags targeting an edition, chapter, or attachment UID are not included in the returned
+///   revision. Use `MkvReader` if these are required.
+///
+/// Media-level metadata (tags with no target, or a target without a UID) is identical to the
+/// metadata `MkvReader` would produce for the same `Tags` element. If `buf` does not start with a
+/// `Tags` element, or if any element header or payload is invalid or truncated, an error is
+/// returned.
+///
+/// # Example
+///
+/// ```no_run
+/// use symphonia_format_mkv::read_tags;
+///
+/// # fn example(tags: &[u8]) -> symphonia_core::errors::Result<()> {
+/// let metadata = read_tags(tags, false)?;
+/// for tag in &metadata.media.tags {
+///     println!("{}: {}", tag.raw.key, tag.raw.value);
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub fn read_tags(buf: &[u8], is_video: bool) -> symphonia_core::errors::Result<MetadataRevision> {
+    let mss = MediaSourceStream::new(Box::new(Cursor::new(buf)), Default::default());
+
+    let mut it = EbmlIterator::new(mss, MkvSchema, Some(buf.len() as u64));
+
+    // In a complete Matroska document, the Tags element is a child of the Segment element. Push a
+    // virtual Segment parent so that the standalone Tags element is validated as if it were
+    // embedded in a Segment.
+    it.push_virtual_parent(SEGMENT_ID)?;
+
+    match it.next_header()?.map(|header| header.element_type()) {
+        Some(MkvElement::Tags) => (),
+        _ => return Err(EbmlError::ElementError("mkv: expected a Tags element").into()),
+    }
+
+    let tags = it.read_master_element::<TagsElement>()?;
+
+    Ok(tags.into_standalone_metadata(is_video))
 }
 
 #[derive(Debug)]
