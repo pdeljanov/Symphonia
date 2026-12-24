@@ -58,16 +58,39 @@ pub fn read_flac_comment_block<B: ReadBytes>(
     vorbis::read_vorbis_comment(reader, builder, &mut side_data)
 }
 
+/// The maximum length of a FLAC picture media type string, in bytes.
+///
+/// A media type is a short ASCII string (e.g. "image/jpeg"), so a small limit is sufficient.
+const MAX_PICTURE_MEDIA_TYPE_LEN: u32 = 1024;
+
+/// The maximum length of a FLAC picture description string, in bytes.
+///
+/// The description is read into memory in its entirety, so the declared length is capped to bound
+/// the amount of memory a corrupt or malicious stream can make the reader allocate.
+const MAX_PICTURE_DESC_LEN: u32 = 16 * 1024 * 1024;
+
+/// The maximum length of FLAC picture image data, in bytes.
+///
+/// A FLAC metadata block length is a 24-bit value, so a native PICTURE block can hold at most
+/// 16 MiB - 1 bytes in total. Capping the image data at 16 MiB therefore allows every valid
+/// block while bounding the amount of memory a corrupt or malicious stream can make the reader
+/// allocate.
+const MAX_PICTURE_DATA_LEN: u32 = 16 * 1024 * 1024;
+
 /// Read a picture metadata block.
 pub fn read_flac_picture_block<B: ReadBytes>(reader: &mut B) -> Result<Visual> {
     let type_enc = reader.read_be_u32()?;
 
     // Read the Media Type length in bytes.
-    // TODO: Apply a limit.
-    let media_type_len = reader.read_be_u32()? as usize;
+    let media_type_len = reader.read_be_u32()?;
+
+    // Reject media types that exceed the maximum length before reading them.
+    if media_type_len > MAX_PICTURE_MEDIA_TYPE_LEN {
+        return decode_error("meta (flac): picture media type length exceeds maximum");
+    }
 
     // Read the Media Type bytes
-    let media_type_buf = reader.read_boxed_slice_exact(media_type_len)?;
+    let media_type_buf = reader.read_boxed_slice_exact(media_type_len as usize)?;
 
     // Convert Media Type bytes to an ASCII string. Non-printable ASCII characters are invalid.
     let media_type = match printable_ascii_to_string(&media_type_buf) {
@@ -81,11 +104,15 @@ pub fn read_flac_picture_block<B: ReadBytes>(reader: &mut B) -> Result<Visual> {
     let mut tags = vec![];
 
     // Read the description length in bytes.
-    // TODO: Apply a limit.
-    let desc_len = reader.read_be_u32()? as usize;
+    let desc_len = reader.read_be_u32()?;
+
+    // Reject descriptions that exceed the maximum length before reading them.
+    if desc_len > MAX_PICTURE_DESC_LEN {
+        return decode_error("meta (flac): picture description length exceeds maximum");
+    }
 
     // Read the description bytes.
-    let desc_buf = reader.read_boxed_slice_exact(desc_len)?;
+    let desc_buf = reader.read_boxed_slice_exact(desc_len as usize)?;
 
     // Convert to a UTF-8 string.
     let desc = String::from_utf8_lossy(&desc_buf);
@@ -113,11 +140,15 @@ pub fn read_flac_picture_block<B: ReadBytes>(reader: &mut B) -> Result<Visual> {
     let _color_mode = reader.read_be_u32()?;
 
     // Read the image data length in bytes.
-    // TODO: Apply a limit.
-    let data_len = reader.read_be_u32()? as usize;
+    let data_len = reader.read_be_u32()?;
+
+    // Reject image data that exceeds the maximum length before reading it.
+    if data_len > MAX_PICTURE_DATA_LEN {
+        return decode_error("meta (flac): picture image data length exceeds maximum");
+    }
 
     // Read the image data.
-    let data = reader.read_boxed_slice_exact(data_len)?;
+    let data = reader.read_boxed_slice_exact(data_len as usize)?;
 
     // Try to detect the image characteristics from the image data. Detect image characteristics
     // will be preferred over what's been stated in the picture block.
@@ -419,4 +450,233 @@ fn escape_identifier(buf: &[u8]) -> String {
     }
 
     ident
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use symphonia_core::errors::Error;
+    use symphonia_core::io::{BufReader, ReadBytes};
+    use symphonia_core::meta::StandardTag;
+
+    use super::{
+        MAX_PICTURE_DATA_LEN, MAX_PICTURE_DESC_LEN, MAX_PICTURE_MEDIA_TYPE_LEN,
+        read_flac_picture_block,
+    };
+
+    /// A `ReadBytes` reader that records the length of every `read_boxed_slice_exact` request.
+    ///
+    /// Small requests are served from the inner buffer. Larger requests are refused instead of
+    /// being allocated, making it possible to observe the requested length without allocating an
+    /// untrusted amount of memory.
+    struct BoxedSliceReadRecorder<'a> {
+        inner: BufReader<'a>,
+        requested_lens: Vec<usize>,
+    }
+
+    impl<'a> BoxedSliceReadRecorder<'a> {
+        fn new(buf: &'a [u8]) -> Self {
+            Self { inner: BufReader::new(buf), requested_lens: Vec::new() }
+        }
+    }
+
+    impl ReadBytes for BoxedSliceReadRecorder<'_> {
+        fn read_byte(&mut self) -> io::Result<u8> {
+            self.inner.read_byte()
+        }
+
+        fn read_double_bytes(&mut self) -> io::Result<[u8; 2]> {
+            self.inner.read_double_bytes()
+        }
+
+        fn read_triple_bytes(&mut self) -> io::Result<[u8; 3]> {
+            self.inner.read_triple_bytes()
+        }
+
+        fn read_quad_bytes(&mut self) -> io::Result<[u8; 4]> {
+            self.inner.read_quad_bytes()
+        }
+
+        fn read_buf(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read_buf(buf)
+        }
+
+        fn read_buf_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
+            self.inner.read_buf_exact(buf)
+        }
+
+        fn read_boxed_slice_exact(&mut self, len: usize) -> io::Result<Box<[u8]>> {
+            self.requested_lens.push(len);
+
+            // Refuse requests that are too large to allocate for a test.
+            if len > 64 {
+                return Err(io::Error::other("refused large boxed slice read"));
+            }
+
+            self.inner.read_boxed_slice_exact(len)
+        }
+
+        fn scan_bytes_aligned<'b>(
+            &mut self,
+            pattern: &[u8],
+            align: usize,
+            buf: &'b mut [u8],
+        ) -> io::Result<&'b mut [u8]> {
+            self.inner.scan_bytes_aligned(pattern, align, buf)
+        }
+
+        fn ignore_bytes(&mut self, count: u64) -> io::Result<()> {
+            self.inner.ignore_bytes(count)
+        }
+
+        fn pos(&self) -> u64 {
+            self.inner.pos()
+        }
+    }
+
+    /// Builds the payload of a FLAC PICTURE block.
+    ///
+    /// The declared length fields are written verbatim, so a block declaring an oversized length
+    /// can be constructed without providing the corresponding data.
+    fn picture_block_payload(
+        media_type_len: u32,
+        media_type: &[u8],
+        desc_len: u32,
+        description: &[u8],
+        data_len: u32,
+        data: &[u8],
+    ) -> Vec<u8> {
+        let mut block = Vec::new();
+        // Picture type: front cover.
+        block.extend_from_slice(&3u32.to_be_bytes());
+        block.extend_from_slice(&media_type_len.to_be_bytes());
+        block.extend_from_slice(media_type);
+        block.extend_from_slice(&desc_len.to_be_bytes());
+        block.extend_from_slice(description);
+        // Width, height, bits-per-pixel, and indexed colours.
+        block.extend_from_slice(&16u32.to_be_bytes());
+        block.extend_from_slice(&16u32.to_be_bytes());
+        block.extend_from_slice(&24u32.to_be_bytes());
+        block.extend_from_slice(&0u32.to_be_bytes());
+        block.extend_from_slice(&data_len.to_be_bytes());
+        block.extend_from_slice(data);
+        block
+    }
+
+    /// Returns a minimal PNG buffer sufficient for image format detection.
+    fn minimal_png() -> Vec<u8> {
+        let mut png = Vec::new();
+        png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&16u32.to_be_bytes());
+        png.extend_from_slice(&16u32.to_be_bytes());
+        // Bit depth, colour type.
+        png.extend_from_slice(&[8, 2]);
+        // Compression method, filter method, interlace method, and CRC.
+        png.extend_from_slice(&[0u8; 7]);
+        png
+    }
+
+    #[test]
+    fn verify_oversized_picture_media_type_length_is_rejected() {
+        // A media type declaring u32::MAX bytes must be rejected with a decode error, and the
+        // declared length must never be forwarded to the reader as a read request.
+        let block = picture_block_payload(u32::MAX, b"", 0, b"", 0, b"");
+        let mut reader = BoxedSliceReadRecorder::new(&block);
+
+        let result = read_flac_picture_block(&mut reader);
+
+        assert!(matches!(result, Err(Error::DecodeError(_))), "unexpected result: {result:?}");
+        assert!(reader.requested_lens.is_empty(), "requested: {:?}", reader.requested_lens);
+    }
+
+    #[test]
+    fn verify_oversized_picture_description_length_is_rejected() {
+        // A description declaring u32::MAX bytes must be rejected with a decode error, and the
+        // declared length must never be forwarded to the reader as a read request.
+        let block = picture_block_payload(9, b"image/png", u32::MAX, b"", 0, b"");
+        let mut reader = BoxedSliceReadRecorder::new(&block);
+
+        let result = read_flac_picture_block(&mut reader);
+
+        assert!(matches!(result, Err(Error::DecodeError(_))), "unexpected result: {result:?}");
+        assert_eq!(reader.requested_lens, [9]);
+    }
+
+    #[test]
+    fn verify_oversized_picture_data_length_is_rejected() {
+        // Image data declaring u32::MAX bytes must be rejected with a decode error, and the
+        // declared length must never be forwarded to the reader as a read request.
+        let block = picture_block_payload(9, b"image/png", 0, b"", u32::MAX, b"");
+        let mut reader = BoxedSliceReadRecorder::new(&block);
+
+        let result = read_flac_picture_block(&mut reader);
+
+        assert!(matches!(result, Err(Error::DecodeError(_))), "unexpected result: {result:?}");
+        assert_eq!(reader.requested_lens, [9, 0]);
+    }
+
+    #[test]
+    fn verify_oversized_picture_lengths_are_decode_error_on_truncated_data() {
+        // Even when the underlying data is truncated, a declared length just above the limit must
+        // be reported as a decode error instead of an I/O underrun.
+        let blocks = [
+            picture_block_payload(MAX_PICTURE_MEDIA_TYPE_LEN + 1, b"", 0, b"", 0, b""),
+            picture_block_payload(9, b"image/png", MAX_PICTURE_DESC_LEN + 1, b"", 0, b""),
+            picture_block_payload(9, b"image/png", 0, b"", MAX_PICTURE_DATA_LEN + 1, b""),
+        ];
+
+        for block in blocks {
+            let mut reader = BufReader::new(&block);
+            let result = read_flac_picture_block(&mut reader);
+            assert!(matches!(result, Err(Error::DecodeError(_))), "unexpected result: {result:?}");
+        }
+    }
+
+    #[test]
+    fn verify_picture_length_limits_are_inclusive() {
+        // A media type of exactly the maximum length passes the length check and is requested.
+        let block = picture_block_payload(MAX_PICTURE_MEDIA_TYPE_LEN, b"", 0, b"", 0, b"");
+        let mut reader = BoxedSliceReadRecorder::new(&block);
+        let _ = read_flac_picture_block(&mut reader);
+        assert_eq!(reader.requested_lens, [MAX_PICTURE_MEDIA_TYPE_LEN as usize]);
+
+        // A description of exactly the maximum length passes the length check and is requested.
+        let block = picture_block_payload(9, b"image/png", MAX_PICTURE_DESC_LEN, b"", 0, b"");
+        let mut reader = BoxedSliceReadRecorder::new(&block);
+        let _ = read_flac_picture_block(&mut reader);
+        assert_eq!(reader.requested_lens, [9, MAX_PICTURE_DESC_LEN as usize]);
+
+        // Image data of exactly the maximum length passes the length check and is requested.
+        let block = picture_block_payload(9, b"image/png", 0, b"", MAX_PICTURE_DATA_LEN, b"");
+        let mut reader = BoxedSliceReadRecorder::new(&block);
+        let _ = read_flac_picture_block(&mut reader);
+        assert_eq!(reader.requested_lens, [9, 0, MAX_PICTURE_DATA_LEN as usize]);
+    }
+
+    #[test]
+    fn verify_small_picture_block_is_parsed() {
+        let png = minimal_png();
+        let block = picture_block_payload(
+            b"image/png".len() as u32,
+            b"image/png",
+            b"Cover".len() as u32,
+            b"Cover",
+            png.len() as u32,
+            &png,
+        );
+        let mut reader = BufReader::new(&block);
+
+        let visual = read_flac_picture_block(&mut reader).expect("valid picture block");
+
+        assert_eq!(visual.media_type.as_deref(), Some("image/png"));
+        let dimensions = visual.dimensions.expect("image dimensions");
+        assert_eq!((dimensions.width, dimensions.height), (16, 16));
+        assert_eq!(visual.tags.len(), 1);
+        assert_eq!(visual.tags[0].raw.key, "DESCRIPTION");
+        assert!(matches!(visual.tags[0].std, Some(StandardTag::Description(_))));
+        assert_eq!(visual.data.as_ref(), png.as_slice());
+    }
 }
