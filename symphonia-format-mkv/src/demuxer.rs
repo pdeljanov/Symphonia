@@ -516,12 +516,12 @@ impl<'s> MkvReader<'s> {
                             return Ok(true);
                         };
 
-                        // Get block data and duration.
-                        let (data, duration) = match block_type {
-                            MkvElement::SimpleBlock => (self.iter.read_binary()?, None),
+                        // Get block data, duration, and discard padding.
+                        let (data, duration, discard_padding) = match block_type {
+                            MkvElement::SimpleBlock => (self.iter.read_binary()?, None, None),
                             MkvElement::BlockGroup => {
                                 let group = self.iter.read_master_element::<BlockGroupElement>()?;
-                                (group.data, group.duration)
+                                (group.data, group.duration, group.discard_padding)
                             }
                             _ => unreachable!(),
                         };
@@ -530,6 +530,7 @@ impl<'s> MkvReader<'s> {
                         if !extract_frames(
                             &data,
                             duration,
+                            discard_padding,
                             cluster_ts,
                             &self.track_states,
                             &mut self.frames,
@@ -634,12 +635,16 @@ impl FormatReader for MkvReader<'_> {
     fn next_packet(&mut self) -> Result<Option<Packet>> {
         loop {
             if let Some(frame) = self.frames.pop_front() {
-                return Ok(Some(Packet::new(
-                    frame.track_num,
-                    frame.pts.into_ts(),
-                    frame.dur.into_dur(),
-                    frame.data,
-                )));
+                let packet = PacketBuilder::new()
+                    .track_id(frame.track_num)
+                    .pts(frame.pts.into_ts())
+                    .dur(frame.dur.into_dur())
+                    .trim_start(frame.trim_start.into_dur())
+                    .trim_end(frame.trim_end.into_dur())
+                    .data(frame.data)
+                    .build();
+
+                return Ok(Some(packet));
             }
 
             if !self.next_element()? {

@@ -12,7 +12,9 @@ use symphonia_core::io::{BufReader, ReadBytes};
 
 use crate::demuxer::TrackState;
 use crate::ebml::{read_signed_vint, read_unsigned_vint};
-use crate::segment::{MatroskaTicks, SegmentTicks, SignedTrackTicks, TrackTicks};
+use crate::segment::{
+    MatroskaTicks, SegmentTicks, SignedMatroskaTicks, SignedTrackTicks, TrackTicks,
+};
 
 enum Lacing {
     None,
@@ -79,6 +81,10 @@ pub(crate) struct Frame {
     pub(crate) pts: SignedTrackTicks,
     /// The frame's duration.
     pub(crate) dur: TrackTicks,
+    /// The duration of decoded frames to trim from the start of the frame.
+    pub(crate) trim_start: TrackTicks,
+    /// The duration of decoded frames to trim from the end of the frame.
+    pub(crate) trim_end: TrackTicks,
     /// Frame data.
     pub(crate) data: Box<[u8]>,
 }
@@ -139,6 +145,7 @@ impl FrameDurationIter {
 pub(crate) fn extract_frames(
     block: &[u8],
     block_duration: Option<TrackTicks>,
+    discard_padding: Option<SignedMatroskaTicks>,
     cluster_ts: SegmentTicks,
     tracks: &HashMap<u32, TrackState>,
     frames: &mut VecDeque<Frame>,
@@ -158,11 +165,20 @@ pub(crate) fn extract_frames(
         _ => return Ok(false),
     };
 
+    let first_frame = frames.len();
+
     match lacing {
         Lacing::None => {
             let data = reader.read_boxed_slice_exact(block.len() - reader.pos() as usize)?;
             let dur = FrameDurationIter::new(block_duration, track, 1).next();
-            frames.push_back(Frame { track_num, pts, data, dur });
+            frames.push_back(Frame {
+                track_num,
+                pts,
+                dur,
+                trim_start: TrackTicks::default(),
+                trim_end: TrackTicks::default(),
+                data,
+            });
         }
         Lacing::Xiph | Lacing::Ebml => {
             // Read number of stored sizes which is actually `number of frames` - 1
@@ -189,7 +205,14 @@ pub(crate) fn extract_frames(
                 let data = reader.read_boxed_slice_exact(frame_size as usize)?;
                 let dur = dur_it.next();
 
-                frames.push_back(Frame { track_num, pts, data, dur });
+                frames.push_back(Frame {
+                    track_num,
+                    pts,
+                    dur,
+                    trim_start: TrackTicks::default(),
+                    trim_end: TrackTicks::default(),
+                    data,
+                });
 
                 // If PTS overflows, end the stream.
                 pts = match pts.checked_add_unsigned(dur) {
@@ -201,7 +224,14 @@ pub(crate) fn extract_frames(
             // Size of last frame is not provided so we read to the end of the block.
             let size = block.len() - reader.pos() as usize;
             let data = reader.read_boxed_slice_exact(size)?;
-            frames.push_back(Frame { track_num, pts, data, dur: dur_it.next() });
+            frames.push_back(Frame {
+                track_num,
+                pts,
+                dur: dur_it.next(),
+                trim_start: TrackTicks::default(),
+                trim_end: TrackTicks::default(),
+                data,
+            });
         }
         Lacing::FixedSize => {
             let num_frames = reader.read_byte()? as usize + 1;
@@ -217,13 +247,39 @@ pub(crate) fn extract_frames(
                 let data = reader.read_boxed_slice_exact(frame_size)?;
                 let dur = dur_it.next();
 
-                frames.push_back(Frame { track_num, pts, data, dur });
+                frames.push_back(Frame {
+                    track_num,
+                    pts,
+                    dur,
+                    trim_start: TrackTicks::default(),
+                    trim_end: TrackTicks::default(),
+                    data,
+                });
 
                 // If PTS overflows, end the stream.
                 pts = match pts.checked_add_unsigned(dur) {
                     Some(pts) => pts,
                     None => return Ok(false),
                 };
+            }
+        }
+    }
+
+    // DiscardPadding is a duration in Matroska ticks (nanoseconds), independent of the timestamp
+    // scale. A positive value signals padding at the end of the block, while a negative value
+    // signals padding at the beginning of the block. For a laced block, end padding follows the
+    // last frame, and start padding precedes the first frame.
+    if let Some(padding) = discard_padding {
+        let trim = padding.magnitude_into_track_ticks(track.track_time_base);
+
+        if padding.get() < 0 {
+            if let Some(frame) = frames.get_mut(first_frame) {
+                frame.trim_start = trim;
+            }
+        }
+        else if padding.get() > 0 {
+            if let Some(frame) = frames.back_mut() {
+                frame.trim_end = trim;
             }
         }
     }

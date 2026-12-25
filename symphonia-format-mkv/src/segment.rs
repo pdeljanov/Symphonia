@@ -177,6 +177,20 @@ impl From<NonZeroU64> for NonZeroMatroskaTicks {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SignedMatroskaTicks(i64);
 
+impl SignedMatroskaTicks {
+    /// Get the underlying value.
+    #[inline]
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+
+    /// Convert the magnitude of `self` into Track ticks using the track timebase.
+    #[inline]
+    pub fn magnitude_into_track_ticks(self, track_time_base: TimeBase) -> TrackTicks {
+        MatroskaTicks(self.0.unsigned_abs()).into_track_ticks(track_time_base)
+    }
+}
+
 impl From<i64> for SignedMatroskaTicks {
     #[inline]
     fn from(value: i64) -> Self {
