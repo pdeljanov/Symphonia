@@ -51,6 +51,7 @@
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::collections::vec_deque::Drain;
 use std::convert::From;
 use std::fmt;
 use std::num::NonZeroU8;
@@ -836,9 +837,25 @@ impl Metadata<'_> {
     /// If there are newer `Metadata` revisions, advances the `MetadataLog` by discarding the
     /// current revision and replacing it with the next revision, returning the discarded
     /// `Metadata`. When there are no newer revisions, `None` is returned. As such, `pop` will never
-    /// completely empty the log.
+    /// completely empty the log. To remove the last remaining revision as well, use
+    /// [`drain_revisions`](Self::drain_revisions).
     pub fn pop(&mut self) -> Option<MetadataRevision> {
         if self.revisions.len() > 1 { self.revisions.pop_front() } else { None }
+    }
+
+    /// Removes all remaining revisions from the log and returns them as an iterator, ordered from
+    /// oldest to newest.
+    ///
+    /// Unlike [`pop`](Self::pop), which never removes the last remaining revision, this method
+    /// removes every revision, including the last one, leaving the log empty. Afterward,
+    /// [`current`](Self::current) returns `None` and [`is_latest`](Self::is_latest) returns `true`.
+    /// New revisions may be pushed to the log and read normally thereafter.
+    ///
+    /// The iterator yields revisions from the front (oldest) to the back (newest) of the log. The
+    /// revisions are removed from the log when the iterator is created, so any revisions not
+    /// consumed before the iterator is dropped are dropped as well.
+    pub fn drain_revisions(&mut self) -> Drain<'_, MetadataRevision> {
+        self.revisions.drain(..)
     }
 }
 
@@ -945,4 +962,142 @@ pub mod well_known {
     pub const METADATA_ID_MATROSKA: MetadataId = MetadataId(0x403);
     /// ISOMP4 tags
     pub const METADATA_ID_ISOMP4: MetadataId = MetadataId(0x404);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_info() -> MetadataInfo {
+        MetadataInfo { metadata: METADATA_ID_NULL, short_name: "test", long_name: "Test" }
+    }
+
+    fn revision_with_title(title: &str) -> MetadataRevision {
+        let mut builder = MetadataBuilder::new(test_info());
+        builder.add_tag(Tag::new_from_parts("TITLE", title, None));
+        builder.build()
+    }
+
+    fn title(revision: &MetadataRevision) -> Option<&str> {
+        match &revision.media.tags.first()?.raw.value {
+            RawValue::String(value) => Some(value.as_str()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn drain_revisions_on_empty_log_yields_nothing() {
+        let mut log = MetadataLog::default();
+        let mut metadata = log.metadata();
+
+        assert_eq!(metadata.drain_revisions().count(), 0);
+        assert!(metadata.current().is_none());
+        assert!(metadata.is_latest());
+    }
+
+    #[test]
+    fn pop_keeps_last_revision_but_drain_revisions_removes_it() {
+        let mut log = MetadataLog::default();
+        log.push(revision_with_title("only"));
+
+        {
+            let mut metadata = log.metadata();
+            assert!(metadata.pop().is_none());
+            assert_eq!(metadata.current().and_then(title), Some("only"));
+
+            let drained: Vec<MetadataRevision> = metadata.drain_revisions().collect();
+            assert_eq!(drained.len(), 1);
+            assert_eq!(drained.first().and_then(title), Some("only"));
+            assert!(metadata.current().is_none());
+            assert!(metadata.is_latest());
+            assert!(metadata.pop().is_none());
+        }
+
+        // The log remains usable after being drained.
+        log.push(revision_with_title("after"));
+        let mut metadata = log.metadata();
+        assert_eq!(metadata.current().and_then(title), Some("after"));
+
+        let drained: Vec<MetadataRevision> = metadata.drain_revisions().collect();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained.first().and_then(title), Some("after"));
+        assert!(metadata.current().is_none());
+        assert!(metadata.is_latest());
+    }
+
+    #[test]
+    fn drain_revisions_yields_revisions_in_order() {
+        let mut log = MetadataLog::default();
+        log.push(revision_with_title("one"));
+        log.push(revision_with_title("two"));
+        log.push(revision_with_title("three"));
+
+        let mut metadata = log.metadata();
+        let mut titles = Vec::new();
+        for revision in metadata.drain_revisions() {
+            titles.push(title(&revision).map(str::to_owned));
+        }
+
+        assert_eq!(
+            titles,
+            [Some("one".to_string()), Some("two".to_string()), Some("three".to_string())]
+        );
+        assert!(metadata.current().is_none());
+        assert!(metadata.is_latest());
+    }
+
+    #[test]
+    fn dropping_drain_iterator_discards_unconsumed_revisions() {
+        let mut log = MetadataLog::default();
+        log.push(revision_with_title("one"));
+        log.push(revision_with_title("two"));
+        log.push(revision_with_title("three"));
+
+        let mut metadata = log.metadata();
+        {
+            let mut revisions = metadata.drain_revisions();
+            let first = revisions.next().expect("drain should yield the first revision");
+            assert_eq!(title(&first), Some("one"));
+            // `revisions` is dropped here with two revisions still unconsumed.
+        }
+
+        assert!(metadata.current().is_none());
+        assert!(metadata.is_latest());
+        assert_eq!(metadata.drain_revisions().count(), 0);
+    }
+
+    #[test]
+    fn drain_revisions_yields_owned_visual_data() {
+        let payload = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+
+        let mut builder = MetadataBuilder::new(test_info());
+        builder.add_visual(Visual {
+            media_type: Some("image/png".to_string()),
+            dimensions: Some(Size { width: 1, height: 1 }),
+            color_mode: None,
+            usage: Some(StandardVisualKey::FrontCover),
+            tags: Vec::new(),
+            data: payload.clone().into_boxed_slice(),
+        });
+
+        let mut log = MetadataLog::default();
+        log.push(builder.build());
+
+        let mut metadata = log.metadata();
+        let mut revision = {
+            let mut drained = metadata.drain_revisions();
+            let revision = drained.next().expect("drain should yield the revision");
+            assert!(drained.next().is_none());
+            revision
+        };
+        assert!(metadata.current().is_none());
+        assert!(metadata.is_latest());
+
+        // The revision is owned, so the visual and its data can be moved out without cloning.
+        let visual = revision.media.visuals.pop().expect("revision should contain a visual");
+        assert!(revision.media.visuals.is_empty());
+        assert_eq!(visual.media_type.as_deref(), Some("image/png"));
+        assert_eq!(visual.usage, Some(StandardVisualKey::FrontCover));
+        assert_eq!(&*visual.data, payload.as_slice());
+    }
 }
