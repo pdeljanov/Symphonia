@@ -210,10 +210,12 @@ pub struct FormatPcm {
 }
 
 impl FormatPcm {
+    pub fn frame_len(&self) -> u32 {
+        u32::from(self.bits_per_sample / 8) * self.channels.count() as u32
+    }
+
     pub fn make_packet_info(&self) -> Result<PacketInfo> {
-        let num_channels = self.channels.count() as u16;
-        let frame_len = (self.bits_per_sample / 8) * num_channels;
-        PacketInfo::without_blocks(u32::from(frame_len))
+        PacketInfo::without_blocks(self.frame_len())
     }
 }
 
@@ -240,7 +242,7 @@ impl FormatAdpcm {
                 }
                 let frames_per_block =
                     (8 * u64::from(self.block_align - 7 * num_channels)) / bits_per_frame + 2;
-                PacketInfo::with_blocks(self.block_align, frames_per_block)
+                PacketInfo::with_blocks(u32::from(self.block_align), frames_per_block)
             }
             CODEC_ID_ADPCM_IMA_WAV => {
                 // Don't allow underflow to occur.
@@ -249,7 +251,7 @@ impl FormatAdpcm {
                 }
                 let frames_per_block =
                     (8 * u64::from(self.block_align - 4 * num_channels)) / bits_per_frame + 1;
-                PacketInfo::with_blocks(self.block_align, frames_per_block)
+                PacketInfo::with_blocks(u32::from(self.block_align), frames_per_block)
             }
             _ => unimplemented!("incomplete new adpcm codec"),
         }
@@ -264,15 +266,17 @@ pub struct FormatIeeeFloat {
 }
 
 impl FormatIeeeFloat {
-    pub fn make_packet_info(&self) -> Result<PacketInfo> {
-        let num_channels = self.channels.count() as u32;
+    pub fn frame_len(&self) -> u32 {
         let bytes_per_sample = match self.codec {
             CODEC_ID_PCM_F32LE | CODEC_ID_PCM_F32BE => 4,
             CODEC_ID_PCM_F64LE | CODEC_ID_PCM_F64BE => 8,
             _ => unreachable!(),
         };
-        let frame_len = num_channels * bytes_per_sample;
-        PacketInfo::without_blocks(frame_len)
+        self.channels.count() as u32 * bytes_per_sample
+    }
+
+    pub fn make_packet_info(&self) -> Result<PacketInfo> {
+        PacketInfo::without_blocks(self.frame_len())
     }
 }
 
@@ -307,9 +311,12 @@ pub struct FormatALaw {
 }
 
 impl FormatALaw {
+    pub fn frame_len(&self) -> u32 {
+        self.channels.count() as u32
+    }
+
     pub fn make_packet_info(&self) -> Result<PacketInfo> {
-        let num_channels = self.channels.count() as u32;
-        PacketInfo::without_blocks(num_channels)
+        PacketInfo::without_blocks(self.frame_len())
     }
 }
 
@@ -321,9 +328,12 @@ pub struct FormatMuLaw {
 }
 
 impl FormatMuLaw {
+    pub fn frame_len(&self) -> u32 {
+        self.channels.count() as u32
+    }
+
     pub fn make_packet_info(&self) -> Result<PacketInfo> {
-        let num_channels = self.channels.count() as u32;
-        PacketInfo::without_blocks(num_channels)
+        PacketInfo::without_blocks(self.frame_len())
     }
 }
 
@@ -335,7 +345,7 @@ pub struct PacketInfo {
 }
 
 impl PacketInfo {
-    pub fn with_blocks(block_size: u16, frames_per_block: u64) -> Result<Self> {
+    pub fn with_blocks(block_size: u32, frames_per_block: u64) -> Result<Self> {
         // Frames/block must be non-zero.
         let frames_per_block = match NonZero::new(frames_per_block) {
             Some(value) => value,
@@ -363,6 +373,35 @@ impl PacketInfo {
         };
 
         Ok(Self { block_size, frames_per_block, max_blocks_per_packet, max_frames_per_packet })
+    }
+
+    /// Create packet information for block-aligned data.
+    ///
+    /// Each block of `block_size` bytes contains `frames_per_block` complete frames followed by
+    /// zero or more trailing padding bytes. Packets are limited to a single block so that decoders
+    /// ignore the trailing padding bytes at the end of each block.
+    pub fn with_block_aligned(block_size: u32, frames_per_block: u64) -> Result<Self> {
+        // Frames/block must be non-zero.
+        let frames_per_block = match NonZero::new(frames_per_block) {
+            Some(value) => value,
+            _ => return decode_error("riff: frames per block is 0"),
+        };
+
+        // Block size must be non-zero.
+        let block_size = match NonZero::new(u64::from(block_size)) {
+            Some(value) => value,
+            None => return decode_error("riff: block size is 0"),
+        };
+
+        // Exactly one block per packet.
+        let max_blocks_per_packet = NonZero::new(1).expect("1 is non-zero");
+
+        Ok(Self {
+            block_size,
+            frames_per_block,
+            max_blocks_per_packet,
+            max_frames_per_packet: frames_per_block,
+        })
     }
 
     pub fn without_blocks(frame_len: u32) -> Result<Self> {
@@ -397,6 +436,7 @@ pub fn next_packet(
     tracks: &[Track],
     data_start_pos: u64,
     data_end_pos: u64,
+    total_frames: Option<u64>,
 ) -> Result<Option<Packet>> {
     let pos = reader.pos();
     if tracks.is_empty() {
@@ -415,18 +455,43 @@ pub fn next_packet(
 
     // The packet timestamp is the position of the first byte of the first frame in the
     // packet relative to the start of the data chunk divided by the length per frame.
-    let pts = match packet_info.get_num_frames_at(pos - data_start_pos).try_into() {
+    let pts: Timestamp = match packet_info.get_num_frames_at(pos - data_start_pos).try_into() {
         Ok(pts) => pts,
         Err(_) => return Ok(None),
     };
 
-    let dur = Duration::from(blocks_per_packet * packet_info.frames_per_block.get());
+    let mut dur = Duration::from(blocks_per_packet * packet_info.frames_per_block.get());
+    let mut trim_end = Duration::ZERO;
+
+    // If the total number of valid frames is known, trim any frames beyond it from the end of the
+    // last packet. This is needed for block-aligned data where the final block is padded out to
+    // the block size, and for sound data with more blocks than declared.
+    if let Some(total_frames) = total_frames {
+        let pts_u64 = u64::try_from(pts.get()).unwrap_or(u64::MAX);
+
+        if pts_u64 >= total_frames {
+            return Ok(None);
+        }
+
+        let valid_frames = (total_frames - pts_u64).min(dur.get());
+        trim_end = dur.saturating_sub(Duration::from(valid_frames));
+        dur = Duration::from(valid_frames);
+    }
+
     let pkt_len = blocks_per_packet * packet_info.block_size.get();
 
     // Copy the frames.
     let packet_buf = reader.read_boxed_slice(pkt_len as usize)?;
 
-    Ok(Some(Packet::new(0, pts, dur, packet_buf)))
+    let packet = PacketBuilder::new()
+        .track_id(0)
+        .pts(pts)
+        .dur(dur)
+        .trim_end(trim_end)
+        .data(packet_buf)
+        .build();
+
+    Ok(Some(packet))
 }
 
 /// TODO: format here refers to format chunk in Wave terminology, but the data being handled here is

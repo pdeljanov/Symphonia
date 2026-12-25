@@ -63,6 +63,8 @@ pub struct AiffReader<'s> {
     packet_info: PacketInfo,
     data_start_pos: u64,
     data_end_pos: Option<u64>,
+    /// Total number of valid frames from the common chunk, for block-aligned sound data.
+    num_sample_frames: Option<u64>,
 }
 
 impl<'s> AiffReader<'s> {
@@ -208,7 +210,12 @@ impl<'s> AiffReader<'s> {
 
         // The common chunk contains the block_align field and possible additional information
         // to handle packetization and seeking.
-        let packet_info = comm.packet_info()?;
+        let packet_info = comm.packet_info(ssnd.block_size)?;
+
+        // For block-aligned sound data, the last block may be padded, so the number of sample
+        // frames declared in the common chunk is the authoritative frame count.
+        let num_sample_frames =
+            if ssnd.block_size != 0 { Some(u64::from(comm.num_sample_frames)) } else { None };
 
         let mut codec_params = AudioCodecParameters::new();
         codec_params
@@ -222,8 +229,14 @@ impl<'s> AiffReader<'s> {
         let mut track = Track::new(0);
         track.with_codec_params(CodecParameters::Audio(codec_params));
 
-        // Append sound data chunk fields to track.
-        if let Some(data_len) = ssnd.len {
+        // For block-aligned sound data, each block holds as many complete frames as fit and the
+        // last block may be padded, so the number of sample frames declared in the common chunk
+        // is the authoritative frame count. Otherwise, append the sound data chunk fields.
+        if let Some(num_frames) = num_sample_frames {
+            track.with_num_frames(num_frames);
+            track.with_duration(Duration::from(num_frames));
+        }
+        else if let Some(data_len) = ssnd.len {
             append_data_params(&mut track, u64::from(data_len), &packet_info);
         }
 
@@ -237,6 +250,7 @@ impl<'s> AiffReader<'s> {
             packet_info,
             data_start_pos: ssnd.data_start_pos,
             data_end_pos: ssnd.len.map(|data_len| ssnd.data_start_pos + u64::from(data_len)),
+            num_sample_frames,
         })
     }
 }
@@ -374,6 +388,7 @@ impl FormatReader for AiffReader<'_> {
             &self.tracks,
             self.data_start_pos,
             self.data_end_pos.unwrap_or(u64::MAX),
+            self.num_sample_frames,
         )
     }
 
@@ -436,9 +451,11 @@ impl FormatReader for AiffReader<'_> {
         // have the same timestamps regardless if the stream was seeked or not.
         let actual_ts = self.packet_info.get_actual_ts(required_ts);
 
-        // Calculate the absolute byte offset of the desired audio frame.
-        let seek_pos =
-            self.data_start_pos + (actual_ts.get() as u64 * self.packet_info.block_size.get());
+        // Calculate the absolute byte offset of the desired audio frame. For block-aligned sound
+        // data, frames are grouped into blocks of `block_size` bytes with `frames_per_block`
+        // complete frames per block. For contiguous sound data, there is one frame per block.
+        let block_index = actual_ts.get() as u64 / self.packet_info.frames_per_block.get();
+        let seek_pos = self.data_start_pos + block_index * self.packet_info.block_size.get();
 
         // If the reader supports seeking we can seek directly to the frame's offset wherever it may
         // be.

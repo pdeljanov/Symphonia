@@ -234,6 +234,7 @@ impl FormatReader for WavReader<'_> {
             &self.tracks,
             self.data_start_pos,
             self.data_end_pos.unwrap_or(u64::MAX),
+            None,
         )
     }
 

@@ -30,12 +30,15 @@ use crate::common::{
 
 use extended::Extended;
 
+/// Maximum supported block size for block-aligned sound data (16 MiB). This bounds the decoder
+/// buffer that may be pre-allocated from the untrusted block size field.
+const MAX_BLOCK_SIZE: u32 = 16 * 1024 * 1024;
+
 /// `CommonChunk` is a required AIFF chunk, containing metadata.
 pub struct CommonChunk {
     /// The number of channels.
     pub num_channels: u16,
     /// The number of audio frames.
-    #[allow(dead_code)]
     pub num_sample_frames: u32,
     /// The sample size in bits.
     pub sample_size: u16,
@@ -180,19 +183,50 @@ impl CommonChunk {
         }))
     }
 
-    pub fn packet_info(&self) -> Result<PacketInfo> {
-        match &self.format_data {
-            FormatData::Pcm(pcm) => pcm.make_packet_info(),
-            FormatData::ALaw(alaw) => alaw.make_packet_info(),
-            FormatData::MuLaw(mulaw) => mulaw.make_packet_info(),
-            FormatData::IeeeFloat(ieee) => ieee.make_packet_info(),
+    pub fn packet_info(&self, block_size: u32) -> Result<PacketInfo> {
+        if block_size == 0 {
+            return match &self.format_data {
+                FormatData::Pcm(pcm) => pcm.make_packet_info(),
+                FormatData::ALaw(alaw) => alaw.make_packet_info(),
+                FormatData::MuLaw(mulaw) => mulaw.make_packet_info(),
+                FormatData::IeeeFloat(ieee) => ieee.make_packet_info(),
+                FormatData::Extensible(_) => {
+                    unsupported_error("aiff: packet info not implemented for format Extensible")
+                }
+                FormatData::Adpcm(_) => {
+                    unsupported_error("aiff: packet info not implemented for format Adpcm")
+                }
+            };
+        }
+
+        // For block-aligned sound data, each block contains as many complete frames as fit, with
+        // any remaining bytes at the end of the block being padding.
+        if block_size > MAX_BLOCK_SIZE {
+            return decode_error("aiff: block size exceeds maximum");
+        }
+
+        let frame_len = match &self.format_data {
+            FormatData::Pcm(pcm) => pcm.frame_len(),
+            FormatData::ALaw(alaw) => alaw.frame_len(),
+            FormatData::MuLaw(mulaw) => mulaw.frame_len(),
+            FormatData::IeeeFloat(ieee) => ieee.frame_len(),
             FormatData::Extensible(_) => {
-                unsupported_error("aiff: packet info not implemented for format Extensible")
+                return unsupported_error(
+                    "aiff: packet info not implemented for format Extensible",
+                );
             }
             FormatData::Adpcm(_) => {
-                unsupported_error("aiff: packet info not implemented for format Adpcm")
+                return unsupported_error("aiff: packet info not implemented for format Adpcm");
             }
+        };
+
+        let frames_per_block = u64::from(block_size / frame_len);
+
+        if frames_per_block == 0 {
+            return decode_error("aiff: block size is smaller than one frame");
         }
+
+        PacketInfo::with_block_aligned(block_size, frames_per_block)
     }
 }
 
@@ -296,7 +330,6 @@ pub struct SoundChunk {
     pub len: Option<u32>,
     #[allow(dead_code)]
     pub offset: u32,
-    #[allow(dead_code)]
     pub block_size: u32,
     pub data_start_pos: u64,
 }
@@ -317,10 +350,6 @@ impl ParseChunk for SoundChunk {
 
         let offset = reader.read_be_u32()?;
         let block_size = reader.read_be_u32()?;
-
-        if block_size != 0 {
-            return unsupported_error("aiff: no support for aiff block-aligned data");
-        }
 
         if offset > len - 8 {
             return decode_error("aiff: sound data offset too large");
