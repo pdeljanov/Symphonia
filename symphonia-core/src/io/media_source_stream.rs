@@ -564,8 +564,98 @@ impl SeekBuffered for MediaSourceStream<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MediaSourceStream, ReadBytes, SeekBuffered};
-    use std::io::{Cursor, Read};
+    use super::{MediaSource, MediaSourceStream, ReadBytes, SeekBuffered};
+    use std::cell::Cell;
+    use std::io::{Cursor, Read, Seek, SeekFrom};
+
+    /// A `MediaSource` that is `Send` but not `Sync` because it contains a `Cell`.
+    struct NotSyncSource {
+        data: Vec<u8>,
+        pos: usize,
+        _not_sync: Cell<u8>,
+    }
+
+    impl NotSyncSource {
+        fn new(data: Vec<u8>) -> Self {
+            NotSyncSource { data, pos: 0, _not_sync: Cell::new(0) }
+        }
+    }
+
+    impl Read for NotSyncSource {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+
+            let len = buf.len().min(self.data.len() - self.pos);
+            buf[..len].copy_from_slice(&self.data[self.pos..self.pos + len]);
+            self.pos += len;
+
+            Ok(len)
+        }
+    }
+
+    impl Seek for NotSyncSource {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            let target = match pos {
+                SeekFrom::Start(pos) => i128::from(pos),
+                SeekFrom::End(off) => self.data.len() as i128 + i128::from(off),
+                SeekFrom::Current(off) => self.pos as i128 + i128::from(off),
+            };
+
+            if target < 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid seek to a negative position",
+                ));
+            }
+
+            self.pos = target as usize;
+
+            Ok(self.pos as u64)
+        }
+    }
+
+    impl MediaSource for NotSyncSource {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.data.len() as u64)
+        }
+    }
+
+    fn assert_send<T: Send + ?Sized>() {}
+
+    #[test]
+    fn verify_mss_accepts_not_sync_media_source() {
+        // `MediaSourceStream` must remain `Send` even though it no longer requires `Sync`.
+        assert_send::<MediaSourceStream<'static>>();
+
+        let data: Vec<u8> = (0..=255u8).collect();
+        let src = NotSyncSource::new(data.clone());
+        let mut mss = MediaSourceStream::new(Box::new(src), Default::default());
+
+        assert!(mss.is_seekable());
+        assert_eq!(mss.byte_len(), Some(data.len() as u64));
+
+        let mut head = [0u8; 16];
+        ReadBytes::read_buf_exact(&mut mss, &mut head).unwrap();
+        assert_eq!(&head[..], &data[..16]);
+
+        // Seek forwards using the absolute position.
+        assert_eq!(mss.seek(SeekFrom::Start(64)).unwrap(), 64);
+        let mut buf = [0u8; 8];
+        ReadBytes::read_buf_exact(&mut mss, &mut buf).unwrap();
+        assert_eq!(&buf[..], &data[64..72]);
+
+        // Seek backwards relative to the end of the source.
+        assert_eq!(mss.seek(SeekFrom::End(-4)).unwrap(), 252);
+        let mut tail = Vec::new();
+        mss.read_to_end(&mut tail).unwrap();
+        assert_eq!(&tail[..], &data[252..]);
+    }
 
     /// Generate a random vector of bytes of the specified length using a PRNG.
     fn generate_random_bytes(len: usize) -> Box<[u8]> {
