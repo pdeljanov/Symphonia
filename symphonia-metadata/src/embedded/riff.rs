@@ -82,7 +82,10 @@ mod info {
 
         // Safety: Key is always ASCII.
         let key = str::from_utf8(&chunk_id).expect("chunk_id contains only ASCII bytes");
+        // INFO strings are NUL-terminated. Strip the terminator, otherwise it ends up as part of
+        // the tag value (and breaks parsers that expect a plain number or date).
         let value = String::from_utf8_lossy(buf);
+        let value = value.trim_end_matches('\0');
 
         builder.add_mapped_tags(RawTag::new(key, value), &RIFF_INFO_MAP);
 

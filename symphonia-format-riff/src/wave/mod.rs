@@ -94,7 +94,7 @@ impl<'s> WavReader<'s> {
             ChunksReader::<RiffWaveChunks>::new(riff_data_len, ByteOrder::LittleEndian);
 
         let mut codec_params = AudioCodecParameters::new();
-        let mut metadata: MetadataLog = Default::default();
+        let mut metadata: MetadataLog = opts.external_data.metadata.unwrap_or_default();
         let mut packet_info = None;
         let mut fact = None;
 
@@ -170,7 +170,7 @@ impl<'s> WavReader<'s> {
                         media_info: MediaInfo::from_track(&track),
                         tracks: vec![track],
                         chapters: opts.external_data.chapters,
-                        metadata: opts.external_data.metadata.unwrap_or_default(),
+                        metadata,
                         packet_info,
                         data_start_pos,
                         data_end_pos,
