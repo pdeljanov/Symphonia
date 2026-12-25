@@ -6,6 +6,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use std::fmt;
+use std::sync::Arc;
 
 use symphonia_core::audio::AmbisonicBFormat;
 use symphonia_core::audio::{ChannelLabel, Channels, Position};
@@ -18,7 +19,7 @@ use symphonia_core::codecs::audio::well_known::{
 use symphonia_core::errors::{Error, Result, decode_error, unsupported_error};
 use symphonia_core::formats::Track;
 use symphonia_core::io::{MediaSourceStream, ReadBytes};
-use symphonia_core::meta::{MetadataBuilder, MetadataRevision};
+use symphonia_core::meta::{MetadataBuilder, MetadataRevision, RawTag, StandardTag, Tag};
 
 use symphonia_metadata::embedded::riff;
 
@@ -559,6 +560,154 @@ impl fmt::Display for FactChunk {
     }
 }
 
+/// The size of the fixed portion of a Broadcast Wave Format `bext` chunk in bytes.
+const BEXT_FIXED_LEN: usize = 602;
+
+/// The maximum number of bytes of the variable-length coding history that will be retained.
+const MAX_CODING_HISTORY_LEN: usize = 65_536;
+
+/// Broadcast Wave Format (`bext`) chunk as defined by EBU Tech 3285.
+pub struct BextChunk {
+    pub description: String,
+    pub originator: String,
+    pub originator_reference: String,
+    pub origination_date: String,
+    pub origination_time: String,
+    /// Number of samples since midnight at the start of the audio.
+    pub time_reference: u64,
+    pub version: u16,
+    pub umid: [u8; 64],
+    pub loudness_value: i16,
+    pub loudness_range: i16,
+    pub max_true_peak_level: i16,
+    pub max_momentary_loudness: i16,
+    pub max_short_term_loudness: i16,
+    pub coding_history: String,
+}
+
+impl BextChunk {
+    /// Read a fixed-length string field. Fixed-length strings are terminated by a NUL byte and
+    /// padded with NUL or space bytes.
+    fn read_fixed_string<B: ReadBytes>(reader: &mut B, len: usize) -> Result<String> {
+        let mut buf = vec![0u8; len];
+        reader.read_buf_exact(&mut buf)?;
+
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let text = String::from_utf8_lossy(&buf[..end]);
+
+        Ok(text.trim_end_matches(' ').to_string())
+    }
+
+    /// Convert the chunk into a metadata revision.
+    ///
+    /// All fields are exposed as raw tags with a `bext:` key prefix. Only the description is
+    /// also mapped to a standard tag. Empty string fields, and an all-zero UMID, are omitted.
+    pub fn into_metadata(self) -> MetadataRevision {
+        let mut builder = MetadataBuilder::new(WAVE_METADATA_INFO);
+
+        if !self.description.is_empty() {
+            let std = StandardTag::Description(Arc::new(self.description.clone()));
+            builder.add_tag(Tag::new_std(RawTag::new("bext:description", self.description), std));
+        }
+
+        add_str_tag(&mut builder, "bext:originator", self.originator);
+        add_str_tag(&mut builder, "bext:originator_reference", self.originator_reference);
+        add_str_tag(&mut builder, "bext:origination_date", self.origination_date);
+        add_str_tag(&mut builder, "bext:origination_time", self.origination_time);
+
+        builder.add_tag(Tag::new(RawTag::new("bext:time_reference", self.time_reference)));
+        builder.add_tag(Tag::new(RawTag::new("bext:version", self.version)));
+
+        if self.umid.iter().any(|&b| b != 0) {
+            builder.add_tag(Tag::new(RawTag::new("bext:umid", &self.umid[..])));
+        }
+
+        // Loudness fields are stored as written in the file, in 0.1 LU units.
+        builder.add_tag(Tag::new(RawTag::new("bext:loudness_value", self.loudness_value)));
+        builder.add_tag(Tag::new(RawTag::new("bext:loudness_range", self.loudness_range)));
+        builder
+            .add_tag(Tag::new(RawTag::new("bext:max_true_peak_level", self.max_true_peak_level)));
+        builder.add_tag(Tag::new(RawTag::new(
+            "bext:max_momentary_loudness",
+            self.max_momentary_loudness,
+        )));
+        builder.add_tag(Tag::new(RawTag::new(
+            "bext:max_short_term_loudness",
+            self.max_short_term_loudness,
+        )));
+
+        add_str_tag(&mut builder, "bext:coding_history", self.coding_history);
+
+        builder.build()
+    }
+}
+
+/// Add a raw string tag to the builder unless the value is empty.
+fn add_str_tag(builder: &mut MetadataBuilder, key: &str, value: String) {
+    if !value.is_empty() {
+        builder.add_tag(Tag::new(RawTag::new(key, value)));
+    }
+}
+
+impl ParseChunk for BextChunk {
+    fn parse<B: ReadBytes>(reader: &mut B, _tag: [u8; 4], len: u32) -> Result<Self> {
+        // The fixed portion of the chunk must be present in its entirety.
+        if (len as usize) < BEXT_FIXED_LEN {
+            return decode_error("wav: malformed bext chunk");
+        }
+
+        let description = Self::read_fixed_string(reader, 256)?;
+        let originator = Self::read_fixed_string(reader, 32)?;
+        let originator_reference = Self::read_fixed_string(reader, 32)?;
+        let origination_date = Self::read_fixed_string(reader, 10)?;
+        let origination_time = Self::read_fixed_string(reader, 8)?;
+
+        // The time reference is a 64-bit sample count stored as two 32-bit little-endian halves.
+        let time_reference_low = u64::from(reader.read_u32()?);
+        let time_reference_high = u64::from(reader.read_u32()?);
+        let time_reference = time_reference_low | (time_reference_high << 32);
+
+        let version = reader.read_u16()?;
+
+        let mut umid = [0u8; 64];
+        reader.read_buf_exact(&mut umid)?;
+
+        let loudness_value = reader.read_i16()?;
+        let loudness_range = reader.read_i16()?;
+        let max_true_peak_level = reader.read_i16()?;
+        let max_momentary_loudness = reader.read_i16()?;
+        let max_short_term_loudness = reader.read_i16()?;
+
+        // Skip the reserved area.
+        reader.ignore_bytes(180)?;
+
+        // The coding history is the only variable-length field. Read at most
+        // MAX_CODING_HISTORY_LEN bytes so that an invalid chunk length cannot force a large
+        // allocation. Any remaining bytes are skipped by the caller.
+        let coding_history_len = (len as usize - BEXT_FIXED_LEN).min(MAX_CODING_HISTORY_LEN);
+        let coding_history_buf = reader.read_boxed_slice_exact(coding_history_len)?;
+        let end = coding_history_buf.iter().position(|&b| b == 0).unwrap_or(coding_history_len);
+        let coding_history = String::from_utf8_lossy(&coding_history_buf[..end]).into_owned();
+
+        Ok(BextChunk {
+            description,
+            originator,
+            originator_reference,
+            origination_date,
+            origination_time,
+            time_reference,
+            version,
+            umid,
+            loudness_value,
+            loudness_range,
+            max_true_peak_level,
+            max_momentary_loudness,
+            max_short_term_loudness,
+            coding_history,
+        })
+    }
+}
+
 pub struct ListChunk {
     pub form: [u8; 4],
     pub len: u32,
@@ -620,6 +769,7 @@ pub enum RiffWaveChunks {
     Format(ChunkParser<WaveFormatChunk>),
     List(ChunkParser<ListChunk>),
     Fact(ChunkParser<FactChunk>),
+    Bext(ChunkParser<BextChunk>),
     Data(ChunkParser<DataChunk>),
 }
 
@@ -635,6 +785,7 @@ impl ParseChunkTag for RiffWaveChunks {
             b"fmt " => parser!(RiffWaveChunks::Format, WaveFormatChunk, tag, len),
             b"LIST" => parser!(RiffWaveChunks::List, ListChunk, tag, len),
             b"fact" => parser!(RiffWaveChunks::Fact, FactChunk, tag, len),
+            b"bext" => parser!(RiffWaveChunks::Bext, BextChunk, tag, len),
             b"data" => parser!(RiffWaveChunks::Data, DataChunk, tag, len),
             _ => None,
         }
