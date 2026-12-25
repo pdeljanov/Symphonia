@@ -548,7 +548,10 @@ impl MediaInfo {
 /// `FormatReader` provides an Iterator-like interface over packets for easy consumption and
 /// filtering. Seeking will invalidate the state of any `Decoder` processing packets from the
 /// `FormatReader` and should be reset after a successful seek operation.
-pub trait FormatReader: Send + Sync {
+///
+/// A `FormatReader` must be [`Send`], but is not required to be [`Sync`], so that a reader may
+/// wrap a [`MediaSource`](crate::io::MediaSource) that is not thread-safe.
+pub trait FormatReader: Send {
     /// Get basic information about the container format.
     fn format_info(&self) -> &FormatInfo;
 

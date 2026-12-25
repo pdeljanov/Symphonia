@@ -895,7 +895,10 @@ pub struct MetadataBuffer {
 }
 
 /// A `MetadataReader` reads and decodes metadata and produces a revision of that decoded metadata.
-pub trait MetadataReader: Send + Sync {
+///
+/// A `MetadataReader` must be [`Send`], but is not required to be [`Sync`], so that a reader may
+/// wrap a [`MediaSource`](crate::io::MediaSource) that is not thread-safe.
+pub trait MetadataReader: Send {
     /// Get basic information about the metadata format.
     fn metadata_info(&self) -> &MetadataInfo;
 
