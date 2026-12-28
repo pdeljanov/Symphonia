@@ -185,9 +185,13 @@ impl<'s> OggReader<'s> {
                 None => return decode_error("ogg: physical byte range end is unknown"),
             };
 
+            // For a single logical stream, the first data page is already the lower bound.
+            // Skip bisection when the seek (including pre-roll) starts there.
+            let at_start = self.tracks.len() == 1 && target_ts <= stream.track().start_ts;
+
             // Bisect the stream while the byte range is large. For smaller ranges, a linear scan is
             // faster than having the the binary search converge.
-            while end_byte_pos - start_byte_pos > 2 * OGG_PAGE_MAX_SIZE as u64 {
+            while !at_start && end_byte_pos - start_byte_pos > 2 * OGG_PAGE_MAX_SIZE as u64 {
                 // Find the middle of the upper and lower byte search range.
                 let mid_byte_pos = (start_byte_pos + end_byte_pos) / 2;
 
