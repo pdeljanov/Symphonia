@@ -97,9 +97,9 @@ impl WaveFormatChunk {
 
         // Block align is redundant for this format, but ideally it should be set correctly. Log if
         // it's incorrect.
-        let expected_block_align = num_channels * (bits_per_sample / 8);
+        let expected_block_align = u32::from(num_channels) * u32::from(bits_per_sample / 8);
 
-        if block_align != expected_block_align {
+        if u32::from(block_align) != expected_block_align {
             info!("fmt_pcm expected block align of {}, got {}", expected_block_align, block_align);
         }
 
@@ -677,7 +677,10 @@ pub fn read_info_chunk(source: &mut MediaSourceStream<'_>, len: u32) -> Result<M
 
 /// Corrects a WAVE channel mask that doesn't is not valid for the stated number of channels.
 fn fix_wave_channel_mask(mut channel_mask: u32, num_channels: u16) -> u32 {
-    let channel_diff = num_channels as i32 - channel_mask.count_ones() as i32;
+    // A channel mask can represent at most 32 channels. Saturate the
+    // target count so untrusted counts cannot overflow the shift below.
+    let target_channels = u32::from(num_channels).min(32);
+    let channel_diff = target_channels as i32 - channel_mask.count_ones() as i32;
 
     if channel_diff != 0 {
         info!("channel mask not set correctly, channel positions may be incorrect!");
@@ -686,12 +689,27 @@ fn fix_wave_channel_mask(mut channel_mask: u32, num_channels: u16) -> u32 {
     // Check that the number of ones in the channel mask match the number of channels.
     if channel_diff > 0 {
         // Too few ones in mask so add extra ones above the most significant one
+        let mut remaining = channel_diff as u32;
         let shift = 32 - (!channel_mask).leading_ones();
-        channel_mask |= ((1 << channel_diff) - 1) << shift;
+        let add_above = remaining.min(32u32.saturating_sub(shift));
+        if add_above > 0 {
+            channel_mask |= (((1u64 << add_above) - 1) << shift) as u32;
+            remaining -= add_above;
+        }
+        // If the highest bit was already set, fill the lowest clear bits.
+        for bit in 0..32 {
+            if remaining == 0 {
+                break;
+            }
+            if channel_mask & (1u32 << bit) == 0 {
+                channel_mask |= 1u32 << bit;
+                remaining -= 1;
+            }
+        }
     }
     else {
         // Too many ones in mask so remove the most significant extra ones
-        while channel_mask.count_ones() != num_channels as u32 {
+        while channel_mask.count_ones() != target_channels {
             let highest_one = 31 - (!channel_mask).leading_ones();
             channel_mask &= !(1 << highest_one);
         }
@@ -710,6 +728,15 @@ fn test_fix_channel_mask() {
     assert_eq!(fix_wave_channel_mask(0b1111111, 0), 0);
     assert_eq!(fix_wave_channel_mask(0b101110111010, 5), 0b10111010);
     assert_eq!(fix_wave_channel_mask(0xFFFFFFFF, 8), 0b11111111);
+
+        // Channel counts at or above the mask width saturate to a full mask.
+        assert_eq!(fix_wave_channel_mask(0, 32), u32::MAX);
+        assert_eq!(fix_wave_channel_mask(0, 64), u32::MAX);
+        assert_eq!(fix_wave_channel_mask(0, u16::MAX), u32::MAX);
+        assert_eq!(fix_wave_channel_mask(u32::MAX, 64), u32::MAX);
+
+        // A mask with only the highest bit set must not overflow the shift.
+        assert_eq!(fix_wave_channel_mask(0x8000_0000, 26), 0x81ff_ffff);
 }
 
 /// Map a WAVE channel count to a set of channels.
