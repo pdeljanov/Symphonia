@@ -37,7 +37,10 @@ impl Atom for EsdsAtom {
 
         if size > MIN_OBJECT_DESCRIPTOR_SIZE {
             // Read into buffer to be able to use a buffer reader.
-            let buf = it.read_boxed_slice_exact(size as usize)?;
+            let buf = it.read_boxed_slice_exact(
+                usize::try_from(size)
+                    .map_err(|_| Error::DecodeError("isomp4 (esds): atom is too large"))?,
+            )?;
 
             let mut reader = BufReader::new(&buf);
 
