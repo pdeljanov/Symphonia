@@ -207,11 +207,17 @@ impl ReadBytes for BufReader<'_> {
     }
 
     fn ignore_bytes(&mut self, count: u64) -> io::Result<()> {
-        if self.buf.len() - self.pos < count as usize {
+        // A count that does not fit in a usize (possible on 32-bit targets) certainly
+        // exceeds the buffer; casting it would truncate it into a small, valid skip.
+        let Ok(count) = usize::try_from(count) else {
+            return underrun_error();
+        };
+
+        if self.buf.len() - self.pos < count {
             return underrun_error();
         }
 
-        self.pos += count as usize;
+        self.pos += count;
         Ok(())
     }
 

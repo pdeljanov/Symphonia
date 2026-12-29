@@ -600,7 +600,10 @@ impl Atom for MetaTagDataAtom {
                 .data_left()?
                 .ok_or(Error::DecodeError("isomp4 (data): expected atom size to be known"))?;
 
-            it.read_boxed_slice_exact(size as usize)?
+            it.read_boxed_slice_exact(
+                usize::try_from(size)
+                    .map_err(|_| Error::DecodeError("isomp4 (data): atom is too large"))?,
+            )?
         };
 
         Ok(MetaTagDataAtom { data, data_type })
@@ -623,7 +626,10 @@ impl Atom for MetaTagNamespaceAtom {
             .ok_or(Error::DecodeError("isomp4 (ilst): expected atom size to be known"))?;
 
         // TODO: Apply a metadata limit.
-        let buf = it.read_boxed_slice_exact(size as usize)?;
+        let buf = it.read_boxed_slice_exact(
+            usize::try_from(size)
+                .map_err(|_| Error::DecodeError("isomp4 (ilst): atom is too large"))?,
+        )?;
 
         // Do a lossy conversion because metadata should not prevent the demuxer from working.
         let value = String::from_utf8_lossy(&buf).to_string();

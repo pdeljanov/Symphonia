@@ -629,13 +629,16 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
             Some(info) => match info.data_type() {
                 EbmlDataType::Master => Err(EbmlError::ExpectedNonMasterElement),
                 EbmlDataType::Unsigned => {
-                    let size = element.data_size.ok_or(EbmlError::UnknownElementDataSize)? as usize;
+                    // Match the u64 before converting, as read_f64() does. Casting first
+                    // would let a size of 2^32 + 1 pass as 1 on 32-bit targets.
+                    let size = element.data_size.ok_or(EbmlError::UnknownElementDataSize)?;
                     match size {
                         0 => {
                             self.discard_current();
                             Ok(None)
                         }
                         1..=8 => {
+                            let size = size as usize;
                             let mut buf = [0u8; 8];
                             self.reader.read_buf_exact(&mut buf[8 - size..])?;
                             self.discard_current();
@@ -675,7 +678,7 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
             Some(info) => match info.data_type() {
                 EbmlDataType::Master => Err(EbmlError::ExpectedNonMasterElement),
                 EbmlDataType::Signed => {
-                    let size = element.data_size.ok_or(EbmlError::UnknownElementDataSize)? as usize;
+                    let size = element.data_size.ok_or(EbmlError::UnknownElementDataSize)?;
 
                     match size {
                         0 => {
@@ -683,6 +686,7 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
                             Ok(None)
                         }
                         1..=8 => {
+                            let size = size as usize;
                             let mut buf = [0u8; 8];
                             self.reader.read_buf_exact(&mut buf[8 - size..])?;
                             self.discard_current();
@@ -797,7 +801,7 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
             Some(info) => match info.data_type() {
                 EbmlDataType::Master => Err(EbmlError::ExpectedNonMasterElement),
                 EbmlDataType::String => {
-                    let size = element.data_size.ok_or(EbmlError::UnknownElementDataSize)? as usize;
+                    let size = Self::data_size_usize(element)?;
                     match size {
                         0 => {
                             self.discard_current();
@@ -841,7 +845,7 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
             Some(info) => match info.data_type() {
                 EbmlDataType::Master => Err(EbmlError::ExpectedNonMasterElement),
                 EbmlDataType::Binary => {
-                    let size = element.data_size.ok_or(EbmlError::UnknownElementDataSize)? as usize;
+                    let size = Self::data_size_usize(element)?;
                     let data = self.reader.read_boxed_slice_exact(size)?;
                     self.discard_current();
                     Ok(data)
@@ -862,7 +866,7 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
             Some(info) => match info.data_type() {
                 EbmlDataType::Master => Err(EbmlError::ExpectedNonMasterElement),
                 EbmlDataType::Binary => {
-                    let size = element.data_size.ok_or(EbmlError::UnknownElementDataSize)? as usize;
+                    let size = Self::data_size_usize(element)?;
                     if size > buf.len() {
                         return Err(EbmlError::BufferTooSmall);
                     }
@@ -874,6 +878,17 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
             },
             _ => Err(EbmlError::UnknownElement),
         }
+    }
+
+    /// The current element's data size as a usize.
+    ///
+    /// An element under an unknown-size parent (a live WebM Segment or Cluster) is not
+    /// bounded by its parent's end, so its declared size can exceed what a 32-bit usize
+    /// holds. That is an error, not a small element: casting it would consume only the
+    /// low 32 bits and then parse the remaining payload as further elements.
+    fn data_size_usize(element: &EbmlElementHeader<S>) -> Result<usize> {
+        let size = element.data_size.ok_or(EbmlError::UnknownElementDataSize)?;
+        usize::try_from(size).map_err(|_| EbmlError::UnexpectedElementDataSize)
     }
 
     /// Get the current element or return an error if there is no current element.

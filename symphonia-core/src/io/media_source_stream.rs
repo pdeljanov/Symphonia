@@ -532,14 +532,16 @@ impl SeekBuffered for MediaSourceStream<'_> {
         let old_pos = self.pos();
 
         // Forward seek.
+        // Saturate rather than assert: seek_buffered_rel() clamps the delta to what the
+        // ring buffer actually holds, so any delta past the buffer behaves the same.
+        // On 32-bit targets the assertion fired for ordinary files, since a sample or
+        // atom more than 2 GiB from the current position is not an error.
         let delta = if pos > old_pos {
-            assert!(pos - old_pos < isize::MAX as u64);
-            (pos - old_pos) as isize
+            (pos - old_pos).min(isize::MAX as u64) as isize
         }
         else if pos < old_pos {
             // Backward seek.
-            assert!(old_pos - pos < isize::MAX as u64);
-            -((old_pos - pos) as isize)
+            -((old_pos - pos).min(isize::MAX as u64) as isize)
         }
         else {
             0

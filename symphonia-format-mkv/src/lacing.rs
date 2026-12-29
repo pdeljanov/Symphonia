@@ -144,7 +144,8 @@ pub(crate) fn extract_frames(
     frames: &mut VecDeque<Frame>,
 ) -> Result<bool> {
     let mut reader = BufReader::new(block);
-    let track_num = read_unsigned_vint(&mut reader)? as u32;
+    let track_num = u32::try_from(read_unsigned_vint(&mut reader)?)
+        .map_err(|_| Error::DecodeError("mkv: block track number is too large"))?;
     let block_rel_ts = SignedTrackTicks::from((reader.read_be_u16()? as i16) as i64);
     let flags = reader.read_byte()?;
     let lacing = parse_flags(flags)?;
