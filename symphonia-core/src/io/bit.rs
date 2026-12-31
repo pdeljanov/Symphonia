@@ -26,6 +26,10 @@ pub mod vlc {
         Err(io::Error::other(desc))
     }
 
+    fn codebook_oom_error<T>(desc: &'static str) -> io::Result<T> {
+        Err(io::Error::new(io::ErrorKind::OutOfMemory, desc))
+    }
+
     /// `BitOrder` describes the relationship between the order of bits in the provided codewords
     /// and the order in which bits are read.
     #[derive(Copy, Clone)]
@@ -175,6 +179,11 @@ pub mod vlc {
         pub fn is_empty(&self) -> bool {
             self.table.is_empty()
         }
+
+        /// Returns the number of bytes reserved for the codebook lookup table.
+        pub fn table_bytes(&self) -> usize {
+            self.table.capacity().saturating_mul(std::mem::size_of::<Entry<E>>())
+        }
     }
 
     /// A codebook builder value entry.
@@ -217,6 +226,7 @@ pub mod vlc {
     pub struct CodebookBuilder {
         bits_per_block: u8,
         bit_order: BitOrder,
+        max_table_bytes: Option<usize>,
     }
 
     impl CodebookBuilder {
@@ -227,7 +237,7 @@ pub mod vlc {
         /// codebook reads bits in an order different from the order of the provided codewords,
         /// then this option can be used to make them compatible.
         pub fn new(bit_order: BitOrder) -> Self {
-            CodebookBuilder { bits_per_block: 4, bit_order }
+            CodebookBuilder { bits_per_block: 4, bit_order, max_table_bytes: None }
         }
 
         /// Specify the number of bits that should be consumed from the source at a time. This value
@@ -240,14 +250,41 @@ pub mod vlc {
             self
         }
 
+        /// Specify the maximum size in bytes of the generated lookup table. If constructing the
+        /// codebook would require a larger table, [`CodebookBuilder::make`] returns an
+        /// [`io::ErrorKind::OutOfMemory`] error.
+        pub fn max_table_bytes(&mut self, max_bytes: usize) -> &mut Self {
+            self.max_table_bytes = Some(max_bytes);
+            self
+        }
+
         fn generate_lut<E: CodebookEntry>(
             bit_order: BitOrder,
             blocks: &[CodebookBlock<E>],
+            max_table_bytes: Option<usize>,
         ) -> io::Result<Vec<Entry<E>>> {
-            // The codebook table.
+            let total_len: usize = blocks
+                .iter()
+                .try_fold(0usize, |acc, block| acc.checked_add(1usize << block.width))
+                .ok_or_else(|| io::Error::other("core (io): codebook overflow"))?;
+
+            if let Some(max_bytes) = max_table_bytes {
+                if total_len.saturating_mul(std::mem::size_of::<Entry<E>>()) > max_bytes {
+                    return codebook_oom_error("core (io): codebook table exceeds memory limit");
+                }
+            }
+
+            // Reserve the exact table length up front so `table.resize` does not double capacity
+            // to the next power of two, and fail cleanly if the allocation cannot be satisfied.
             let mut table = Vec::new();
+            if table.try_reserve_exact(total_len).is_err() {
+                return codebook_oom_error("core (io): codebook allocation failed");
+            }
 
             let mut queue = VecDeque::new();
+            if queue.try_reserve_exact(blocks.len()).is_err() {
+                return codebook_oom_error("core (io): codebook allocation failed");
+            }
 
             // The computed end of the table given the blocks in the queue.
             let mut table_end = 0u32;
@@ -302,7 +339,9 @@ pub mod vlc {
                     table[table_base + offset] = jump_entry;
 
                     // Add the length of the child block to the end of the table.
-                    table_end += 1 << child_block_width;
+                    table_end = table_end
+                        .checked_add(1u32 << child_block_width)
+                        .ok_or_else(|| io::Error::other("core (io): codebook overflow"))?;
 
                     // Update the entry count.
                     entry_count += 1;
@@ -388,6 +427,16 @@ pub mod vlc {
             // Only attempt to generate something if there are code words.
             if !codes.is_empty() {
                 let prefix_mask = !(!0 << self.bits_per_block);
+                let block_bytes =
+                    (1usize << self.bits_per_block).saturating_mul(std::mem::size_of::<Entry<E>>());
+                let max_blocks = self.max_table_bytes.map(|limit| limit / block_bytes);
+
+                if max_blocks.is_some_and(|limit| blocks.len() >= limit) {
+                    return codebook_oom_error("core (io): codebook table exceeds memory limit");
+                }
+                if blocks.try_reserve(1).is_err() {
+                    return codebook_oom_error("core (io): codebook allocation failed");
+                }
 
                 // Push a root block.
                 blocks.push(CodebookBlock::new(self.bits_per_block));
@@ -414,6 +463,15 @@ pub mod vlc {
                             parent_block_id = block_id;
                         }
                         else {
+                            if max_blocks.is_some_and(|limit| blocks.len() >= limit) {
+                                return codebook_oom_error(
+                                    "core (io): codebook table exceeds memory limit",
+                                );
+                            }
+                            if blocks.try_reserve(1).is_err() {
+                                return codebook_oom_error("core (io): codebook allocation failed");
+                            }
+
                             // Add a child block to the parent block.
                             let block_id = blocks.len();
 
@@ -434,6 +492,10 @@ pub mod vlc {
 
                     let block = &mut blocks[parent_block_id];
 
+                    if block.values.try_reserve(1).is_err() {
+                        return codebook_oom_error("core (io): codebook allocation failed");
+                    }
+
                     // Push the value.
                     block.values.push(CodebookValue::new(prefix as u16, len, code_len, value));
 
@@ -443,7 +505,8 @@ pub mod vlc {
             }
 
             // Generate the codebook lookup table.
-            let table = CodebookBuilder::generate_lut(self.bit_order, &blocks)?;
+            let table =
+                CodebookBuilder::generate_lut(self.bit_order, &blocks, self.max_table_bytes)?;
 
             Ok(Codebook {
                 table,
@@ -1678,7 +1741,49 @@ mod tests {
         let mut builder = CodebookBuilder::new(BitOrder::Verbatim);
         let codebook = builder.make::<Entry8x8>(&[], &[], &[]);
         assert_eq!(codebook.is_ok(), true);
-        assert_eq!(codebook.unwrap().is_empty(), true);
+        let codebook = codebook.unwrap();
+        assert_eq!(codebook.is_empty(), true);
+        assert_eq!(codebook.table_bytes(), 0);
+    }
+
+    #[test]
+    fn verify_codebook_builder_exact_reservation_and_limit() {
+        use super::vlc::Entry32x32;
+
+        // Complete 1029-block tree: 252 8-bit codes + 2048 17-bit codes
+        // (1 + 4 + 1024 = 1029 blocks of 256 entries = 263,424 entries).
+        let mut codes = Vec::with_capacity(2300);
+        let mut code_lens = Vec::with_capacity(2300);
+        let mut values = Vec::with_capacity(2300);
+        for code in 0..252u32 {
+            codes.push(code);
+            code_lens.push(8);
+            values.push(code);
+        }
+        for i in 0..2048u32 {
+            codes.push((0xFC << 9) | i);
+            code_lens.push(17);
+            values.push(252 + i);
+        }
+
+        let mut builder = CodebookBuilder::new(BitOrder::Reverse);
+        builder.bits_per_read(8);
+        let unbounded = builder.make::<Entry32x32>(&codes, &code_lens, &values).unwrap();
+        let exact_bytes = unbounded.table_bytes();
+
+        // Exact reservation avoids doubling capacity to the next power of two (524,288 entries).
+        assert_eq!(unbounded.table.len(), 1029 * 256);
+        assert_eq!(unbounded.table.capacity(), 1029 * 256);
+        assert!(exact_bytes > 0);
+
+        // Allowing the exact byte size succeeds; one byte less returns OutOfMemory.
+        builder.max_table_bytes(exact_bytes);
+        let bounded = builder.make::<Entry32x32>(&codes, &code_lens, &values).unwrap();
+        assert_eq!(bounded.table_bytes(), exact_bytes);
+
+        builder.max_table_bytes(exact_bytes - 1);
+        let err = builder.make::<Entry32x32>(&codes, &code_lens, &values).err().unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::OutOfMemory);
     }
 
     fn generate_codebook(bit_order: BitOrder) -> (Codebook<Entry8x8>, Vec<u8>, &'static str) {
