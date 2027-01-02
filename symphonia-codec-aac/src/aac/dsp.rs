@@ -85,61 +85,93 @@ impl Dsp {
             // Zero the eight short sequence buffer.
             self.pcm_short.fill(0.0);
 
+            // ESP32-PATCH: indexed loops rewritten as slice zips
+            // (LLVM Xtensa ICE on the range-index forms; see workspace
+            // Cargo.toml [patch.crates-io] note). Semantics unchanged.
             for (w, src) in self.pcm_long.chunks_exact(256).enumerate() {
+                let (src_lo, src_hi) = src.split_at(128);
+                let dst = &mut self.pcm_short[w * 128..w * 128 + 256];
+                let (dst_lo, dst_hi) = dst.split_at_mut(128);
                 if w > 0 {
-                    for i in 0..128 {
-                        self.pcm_short[w * 128 + i] += src[i] * short_win[i];
-                        self.pcm_short[w * 128 + i + 128] += src[i + 128] * short_win[127 - i];
+                    for ((d, s), win) in dst_lo.iter_mut().zip(src_lo.iter()).zip(short_win.iter()) {
+                        *d += s * win;
+                    }
+                    for ((d, s), win) in dst_hi.iter_mut().zip(src_hi.iter()).zip(short_win.iter().rev()) {
+                        *d += s * win;
                     }
                 }
                 else {
-                    for i in 0..128 {
-                        self.pcm_short[i] = src[i] * prev_short_win[i];
-                        self.pcm_short[i + 128] = src[i + 128] * short_win[127 - i];
+                    for ((d, s), win) in dst_lo.iter_mut().zip(src_lo.iter()).zip(prev_short_win.iter()) {
+                        *d = s * win;
+                    }
+                    for ((d, s), win) in dst_hi.iter_mut().zip(src_hi.iter()).zip(short_win.iter().rev()) {
+                        *d = s * win;
                     }
                 }
             }
         }
 
         // Output new audio samples.
+        // ESP32-PATCH: slice zips instead of indexed range loops (ICE).
         match seq {
             ONLY_LONG_SEQUENCE | LONG_START_SEQUENCE => {
-                for i in 0..1024 {
-                    dst[i] = delay[i] + (self.pcm_long[i] * prev_long_win[i]);
+                for (((d, dl), (p, w))) in dst
+                    .iter_mut()
+                    .zip(delay.iter())
+                    .zip(self.pcm_long.iter().zip(prev_long_win.iter()))
+                {
+                    *d = *dl + (p * w);
                 }
             }
             EIGHT_SHORT_SEQUENCE => {
                 dst[..SHORT_WIN_POINT0].copy_from_slice(&delay[..SHORT_WIN_POINT0]);
 
-                for i in SHORT_WIN_POINT0..1024 {
-                    dst[i] = delay[i] + self.pcm_short[i - SHORT_WIN_POINT0];
+                for ((d, dl), ps) in dst[SHORT_WIN_POINT0..1024]
+                    .iter_mut()
+                    .zip(delay[SHORT_WIN_POINT0..1024].iter())
+                    .zip(self.pcm_short.iter())
+                {
+                    *d = *dl + *ps;
                 }
             }
             LONG_STOP_SEQUENCE => {
                 dst[..SHORT_WIN_POINT0].copy_from_slice(&delay[..SHORT_WIN_POINT0]);
 
-                for i in SHORT_WIN_POINT0..SHORT_WIN_POINT1 {
-                    dst[i] = delay[i] + self.pcm_long[i] * prev_short_win[i - SHORT_WIN_POINT0];
+                for (((d, dl), pl), ws) in dst[SHORT_WIN_POINT0..SHORT_WIN_POINT1]
+                    .iter_mut()
+                    .zip(delay[SHORT_WIN_POINT0..SHORT_WIN_POINT1].iter())
+                    .zip(self.pcm_long[SHORT_WIN_POINT0..SHORT_WIN_POINT1].iter())
+                    .zip(prev_short_win.iter())
+                {
+                    *d = *dl + pl * ws;
                 }
-                for i in SHORT_WIN_POINT1..1024 {
-                    dst[i] = delay[i] + self.pcm_long[i];
+                for ((d, dl), pl) in dst[SHORT_WIN_POINT1..1024]
+                    .iter_mut()
+                    .zip(delay[SHORT_WIN_POINT1..1024].iter())
+                    .zip(self.pcm_long[SHORT_WIN_POINT1..1024].iter())
+                {
+                    *d = *dl + *pl;
                 }
             }
             _ => unreachable!(),
         };
 
         // Save delay for overlap.
+        // ESP32-PATCH: slice zips instead of indexed range loops (ICE).
         match seq {
             ONLY_LONG_SEQUENCE | LONG_STOP_SEQUENCE => {
-                for i in 0..1024 {
-                    delay[i] = self.pcm_long[i + 1024] * long_win[1023 - i];
+                for ((d, p), w) in delay
+                    .iter_mut()
+                    .zip(self.pcm_long[1024..].iter())
+                    .zip(long_win.iter().rev())
+                {
+                    *d = p * w;
                 }
             }
             EIGHT_SHORT_SEQUENCE => {
-                for i in 0..SHORT_WIN_POINT1 {
-                    // Last part is already windowed.
-                    delay[i] = self.pcm_short[i + 512 + 64];
-                }
+                // Last part is already windowed.
+                delay[..SHORT_WIN_POINT1]
+                    .copy_from_slice(&self.pcm_short[512 + 64..512 + 64 + SHORT_WIN_POINT1]);
 
                 delay[SHORT_WIN_POINT1..].fill(0.0);
             }
@@ -147,8 +179,12 @@ impl Dsp {
                 delay[..SHORT_WIN_POINT0]
                     .copy_from_slice(&self.pcm_long[1024..(SHORT_WIN_POINT0 + 1024)]);
 
-                for i in SHORT_WIN_POINT0..SHORT_WIN_POINT1 {
-                    delay[i] = self.pcm_long[i + 1024] * short_win[127 - (i - SHORT_WIN_POINT0)];
+                for ((d, p), w) in delay[SHORT_WIN_POINT0..SHORT_WIN_POINT1]
+                    .iter_mut()
+                    .zip(self.pcm_long[(SHORT_WIN_POINT0 + 1024)..(SHORT_WIN_POINT1 + 1024)].iter())
+                    .zip(short_win.iter().rev())
+                {
+                    *d = p * w;
                 }
 
                 delay[SHORT_WIN_POINT1..].fill(0.0);
